@@ -5,6 +5,8 @@
 [![Languages](https://img.shields.io/badge/languages-EN%20%7C%20UA%20%7C%20RU-brightgreen?style=flat-square)](#)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](LICENSE)
 
+🌐 **Languages:** **🇬🇧 English** | [🇺🇦 Українська](README.uk.md) | [🇷🇺 Русский](README.ru.md)
+
 Interactive, **multilingual (English / Українська / Русский)** AI co-pilot and **built-in local MCP server** for **OrcaSlicer 2.5+** combining real-time **`numpy` 3D geometry & overhang analysis**, **pure-NumPy orthographic PNG mesh previews**, a **low-noise orientation detector**, a zero-token **Pre-Flight Scorecard**, **G-code physics audit**, **multi-slot AMS awareness**, **Custom G-code diff & safety linting**, **hardware-safe limits guard & 1-click reversible preset apply with Undo & Snapshots**, **Defect & Calibration Wizards**, **13+ BYOK & local AI providers**, and direct control from external AI desktop clients (Antigravity, Cursor, Claude Code, Claude Desktop).
 
 ---
