@@ -20,14 +20,21 @@ from pathlib import Path
 
 PLUGIN_NAME = "orca-ai-assistant"
 PLUGIN_DISPLAY_NAME = "Orca AI Assistant"
-PLUGIN_VERSION = "3.2.0"
+PLUGIN_VERSION = "3.2.1"
 PLUGIN_AUTHOR = "Anton & Antigravity"
 PLUGIN_DESCRIPTION = (
-    "Multilingual (EN / UA / RU) interactive AI co-pilot & built-in MCP server for OrcaSlicer 2.5+: "
-    "3D geometry & overhang analysis, deterministic Pre-Flight scorecard, "
-    "multi-slot AMS awareness, Custom G-code diff & safety linter, "
-    "1-click apply with Undo & Preset Snapshots, Defect & Calibration wizards, "
-    "13+ AI providers, and Streamable HTTP MCP control from Antigravity/Cursor/Claude."
+    "[EN] Multilingual (EN/UA/RU) AI co-pilot & built-in MCP server for OrcaSlicer 2.5+: "
+    "3D geometry & overhang analysis, pure-NumPy PNG plate previews, orientation detector, "
+    "zero-token Pre-Flight scorecard, G-code physics audit, multi-slot AMS, Custom G-code diff & linter, "
+    "hardware-safe limits guard, 1-click apply with Undo & Snapshots, Defect/Calibration wizards, 13+ AI providers. "
+    "• [UA] Багатомовний ШІ-помічник і локальний MCP-сервер для OrcaSlicer 2.5+: "
+    "3D-аналіз геометрії й нависань, PNG-прев'ю столу, детектор орієнтації, Pre-Flight перевірки, "
+    "фізичний аудит G-code, AMS, diff і лінтер Custom G-code, захист лімітів принтера, Undo та знімки, "
+    "майстри дефектів/калібрування, 13+ ШІ-провайдерів. "
+    "• [RU] Мультиязычный ИИ-помощник и локальный MCP-сервер для OrcaSlicer 2.5+: "
+    "3D-анализ геометрии и нависаний, PNG-превью стола, детектор ориентации, Pre-Flight проверки, "
+    "физический аудит G-code, AMS, diff и линтер Custom G-code, защита лимитов принтера, Undo и снимки, "
+    "мастера дефектов/калибровки, 13+ ИИ-провайдеров."
 )
 
 ASSET_EXTENSIONS = {".svg", ".json", ".html", ".css", ".js"}

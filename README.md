@@ -1,7 +1,7 @@
 # 🤖 Orca AI Assistant
 
 [![OrcaSlicer](https://img.shields.io/badge/OrcaSlicer-2.5%2B-0f968b?style=flat-square)](https://www.orcaslicer.com/)
-[![Version](https://img.shields.io/badge/version-3.2.0-blue?style=flat-square)](https://github.com/Belik1982/orca-ai-assistant/releases)
+[![Version](https://img.shields.io/badge/version-3.2.1-blue?style=flat-square)](https://github.com/Belik1982/orca-ai-assistant/releases)
 [![Languages](https://img.shields.io/badge/languages-EN%20%7C%20UA%20%7C%20RU-brightgreen?style=flat-square)](#)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](LICENSE)
 

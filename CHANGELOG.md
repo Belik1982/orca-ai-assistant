@@ -1,5 +1,10 @@
 # Changelog
 
+## [3.2.1] - 2026-12-06
+### Changed
+- Updated `[tool.orcaslicer.plugin]` `description` (and `pyproject.toml`) to reflect all `v3.2.0` features in a compact multilingual (`EN / UA / RU`) single-line format compatible with OrcaSlicer's PEP 723 metadata parser.
+- Added Ukrainian (`README.uk.md`) and Russian (`README.ru.md`) documentation with a top language switcher bar across all three READMEs.
+
 ## [3.2.0] - 2026-12-06
 ### Added
 - **Pure-NumPy Hybrid Orthographic PNG Preview (`mesh_renderer.py`, MCP `render_plate_preview`)**: Zero-dependency hybrid rasterizer (vectorized z-buffered centroid splat for high-poly organic meshes + exact barycentric rasterization for low-poly CAD faces) returning MCP `ImageContent` with Top / Front / Side / Bottom views and color-coded overhangs/bed contact.
