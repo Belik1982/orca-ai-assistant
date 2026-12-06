@@ -1838,6 +1838,197 @@ console.log("MARKDOWN_JS_OK");
             self.assertEqual(upd["preflight"]["status"], "danger")
             self.assertEqual(len(env.notifications), 1)
 
+    def test_multiplate_active_plate_filtering_and_fallback(self) -> None:
+        env = FakeOrcaEnvironment()
+        env.printer_values["printable_area"] = "0x0,256x0,256x256,0x256"
+
+        def _make_plate_obj(name: str, cx: float, cy: float, slot: int) -> Any:
+            vol = types.SimpleNamespace(
+                is_modifier=lambda: False,
+                is_negative_volume=lambda: False,
+                is_support_enforcer=lambda: False,
+                is_support_blocker=lambda: False,
+                is_model_part=lambda: True,
+                extruder_id=lambda: slot,
+                mesh_errors_count=lambda: 0,
+                is_fdm_support_painted=lambda: False,
+                is_seam_painted=lambda: False,
+                mesh=lambda: None,
+            )
+            bb = types.SimpleNamespace(
+                min=types.SimpleNamespace(x=cx - 10.0, y=cy - 10.0, z=0.0),
+                max=types.SimpleNamespace(x=cx + 10.0, y=cy + 10.0, z=20.0),
+                size=lambda: types.SimpleNamespace(x=20.0, y=20.0, z=20.0),
+            )
+            inst = types.SimpleNamespace(
+                bounding_box=lambda: bb,
+                matrix=lambda: [[1, 0, 0, cx], [0, 1, 0, cy], [0, 0, 1, 0], [0, 0, 0, 1]],
+                is_printable=lambda: True,
+            )
+            return types.SimpleNamespace(
+                name=name,
+                instances=lambda: [inst],
+                volumes=lambda: [vol],
+                raw_mesh_bounding_box=lambda: bb,
+            )
+
+        # OrcaSlicer 5-plate layout: stride = 256 * 1.2 = 307.2, cols = 3
+        stride = 256.0 * 1.2
+        plate_objs = [
+            _make_plate_obj("Plate1_Part", 128.0 + 0 * stride, 128.0 - 0 * stride, 1),
+            _make_plate_obj("Plate2_Part", 128.0 + 1 * stride, 128.0 - 0 * stride, 2),
+            _make_plate_obj("Plate3_Silk", 128.0 + 2 * stride, 128.0 - 0 * stride, 5),
+            _make_plate_obj("Plate4_Part", 128.0 + 0 * stride, 128.0 - 1 * stride, 3),
+            _make_plate_obj("Plate5_Part", 128.0 + 1 * stride, 128.0 - 1 * stride, 4),
+        ]
+        active_plate = {"idx": 0}
+        model_mock = types.SimpleNamespace(
+            current_plate_index=lambda: active_plate["idx"],
+            material_count=lambda: 0,
+            is_mm_painted=lambda: False,
+            is_fuzzy_skin_painted=lambda: False,
+            objects=lambda: plate_objs,
+        )
+        env.orca.host.model = lambda: model_mock
+
+        with mock.patch("orca_ai_assistant.orca_bridge.geometry.orca", env.orca):
+            res0 = geometry_mod.inspect_plate_geometry("en")
+            self.assertTrue(res0["has_model"])
+            self.assertTrue(res0["active_plate_filtered"])
+            self.assertEqual(res0["project_object_count"], 5)
+            self.assertEqual([o["name"] for o in res0["objects"]], ["Plate1_Part"])
+
+            active_plate["idx"] = 2
+            res2 = geometry_mod.inspect_plate_geometry("en")
+            self.assertTrue(res2["has_model"])
+            self.assertEqual([o["name"] for o in res2["objects"]], ["Plate3_Silk"])
+            self.assertEqual(res2["objects"][0]["extruder_ids"], [5])
+
+            active_plate["idx"] = 3
+            res3 = geometry_mod.inspect_plate_geometry("en")
+            self.assertEqual([o["name"] for o in res3["objects"]], ["Plate4_Part"])
+
+            active_plate["idx"] = 5
+            res5 = geometry_mod.inspect_plate_geometry("en")
+            self.assertFalse(res5["has_model"])
+            self.assertEqual(res5["object_count"], 0)
+            self.assertEqual(res5["project_object_count"], 5)
+
+            # Fallback when printable_area is missing
+            del env.printer_values["printable_area"]
+            active_plate["idx"] = 2
+            res_fb = geometry_mod.inspect_plate_geometry("en")
+            self.assertFalse(res_fb["active_plate_filtered"])
+            self.assertEqual(res_fb["object_count"], 5)
+
+    def test_preflight_multi_extruder_values_active_slots_and_auto_brim(self) -> None:
+        base_presets = {
+            "flat_values": {
+                "brim_type": "auto_brim",
+                "sparse_infill_pattern": "crosshatch",
+                "enable_support": "1",
+                "curr_bed_type": "Textured PEI Plate",
+                "nozzle_diameter": "0.4",
+                "layer_height": "0.2",
+                "outer_wall_line_width": "0.42",
+                "inner_wall_line_width": "0.45",
+                "outer_wall_speed": "150,150,150",
+                "inner_wall_speed": "120",
+                "sparse_infill_speed": "120",
+                "wall_generator": "arachne",
+                "wall_loops": "3",
+                "top_shell_layers": "5",
+            },
+            "filament_slots": [
+                {"slot": 1, "type": "PLA", "nozzle_temp": "220,220", "bed_temp": "60", "max_volumetric_speed": "21,40", "fan_max": "100,100", "close_fan_first_layers": "1"},
+                {"slot": 3, "type": "PETG", "nozzle_temp": "250,250", "bed_temp": "70", "max_volumetric_speed": "16,16", "fan_max": "60,60", "close_fan_first_layers": "3"},
+                {"slot": 5, "type": "PLA", "nozzle_temp": "230,230", "bed_temp": "55", "max_volumetric_speed": "12,12", "fan_max": "100,100", "close_fan_first_layers": "1"},
+            ],
+            "custom_gcode": {},
+        }
+
+        # Single-slot plate (Slot 5 only) with tiny contact + auto_brim:
+        # Must NOT trigger ams_material_clash (unused Slot 3 PETG ignored),
+        # MUST trigger volumetric_flow_exceeded against Slot 5 limit (12 vs 0.45*0.2*150=13.5 > 12*1.05=12.6),
+        # and MUST trigger tiny_bed_contact_auto_brim.
+        silk_plate = {
+            "has_model": True,
+            "is_mm_painted": False,
+            "total_overhang_45_mm2": 0.0,
+            "total_overhang_60_mm2": 0.0,
+            "objects": [{
+                "name": "TinyThumb",
+                "is_manifold": True,
+                "mesh_errors": 0,
+                "bed_contact_mm2": 8.1,
+                "size_z": 20.1,
+                "height_to_base_ratio": 1.6,
+                "extruder_ids": [5],
+            }],
+        }
+        res_single = run_preflight_checks(silk_plate, base_presets, lang="en")
+        ids_single = {c["id"] for c in res_single["checks"]}
+        self.assertNotIn("ams_material_clash", ids_single)
+        self.assertIn("volumetric_flow_exceeded", ids_single)
+        self.assertIn("tiny_bed_contact_auto_brim", ids_single)
+        brim_chk = next(c for c in res_single["checks"] if c["id"] == "tiny_bed_contact_auto_brim")
+        self.assertEqual(brim_chk["fix"][0]["value"], "outer_only")
+
+        # Multi-slot plate using BOTH Slot 3 (PETG) and Slot 5 (PLA):
+        # MUST trigger ams_material_clash with real parsed temperatures (250/70°C) and (230/55°C), not 0°C!
+        mixed_plate = {
+            "has_model": True,
+            "is_mm_painted": False,
+            "total_overhang_45_mm2": 0.0,
+            "total_overhang_60_mm2": 0.0,
+            "objects": [
+                {"name": "Body", "is_manifold": True, "mesh_errors": 0, "bed_contact_mm2": 500.0, "size_z": 40.0, "height_to_base_ratio": 1.0, "extruder_ids": [3]},
+                {"name": "Joint", "is_manifold": True, "mesh_errors": 0, "bed_contact_mm2": 200.0, "size_z": 20.0, "height_to_base_ratio": 0.8, "extruder_ids": [5]},
+            ],
+        }
+        res_mixed = run_preflight_checks(mixed_plate, base_presets, lang="en")
+        clash = next((c for c in res_mixed["checks"] if c["id"] == "ams_material_clash"), None)
+        self.assertIsNotNone(clash)
+        assert clash is not None
+        self.assertIn("250/70°C", clash["detail"])
+        self.assertIn("230/55°C", clash["detail"])
+
+    def test_gcode_max_z_ignores_end_gcode_park_and_plate_selected_resets_baseline(self) -> None:
+        # Case 1: max_z_height comment present, end G-code parks Z95.9 -> must report 32.0
+        gcode_with_header = "\n".join([
+            "; total layer number: 159",
+            "; max_z_height: 32.00",
+            "; CHANGE_LAYER",
+            "; Z_HEIGHT: 31.8",
+            "G1 Z31.8 F1200",
+            ";======== P2S end gcode ==========",
+            "G1 Z95.9 F3000 ; park bed/head",
+        ])
+        s1 = summarize_gcode_text(gcode_with_header, "plate3.gcode")
+        self.assertEqual(s1["max_z"], 32.0)
+
+        # Case 2: No max_z_height comment, end G-code marker followed by G1 Z120.0 -> must report 24.4
+        gcode_no_header = "\n".join([
+            "G1 Z0.2 F1200",
+            "G1 Z24.4 F1200",
+            "; machine_end_gcode",
+            "G1 Z120.0 F3000",
+        ])
+        s2 = summarize_gcode_text(gcode_no_header, "nohdr.gcode")
+        self.assertEqual(s2["max_z"], 24.4)
+
+        # Case 3: PlateSelected lifecycle resets _baseline_slice and _slice_delta
+        env = FakeOrcaEnvironment()
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch("orca_ai_assistant.orca_bridge.presets.orca", env.orca), \
+             mock.patch("orca_ai_assistant.controller.controller.orca", env.orca):
+            ctrl = AssistantController(storage=StorageManager(td))
+            ctrl._baseline_slice = {"ok": True, "estimated_time_sec": 3600}
+            ctrl._slice_delta = {"time_delta_sec": -600}
+            ctrl.handle_lifecycle_event(types.SimpleNamespace(name="PlateSelected"), types.SimpleNamespace(code="Ok"))
+            self.assertIsNone(ctrl._baseline_slice)
+            self.assertIsNone(ctrl._slice_delta)
+
 
 # ============================================================================
 # 6B. Built-in Local MCP Server (Streamable HTTP JSON-RPC 2.0)

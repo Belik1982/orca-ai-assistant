@@ -657,7 +657,15 @@ class AssistantController:
             self._maybe_refresh_on_lifecycle(include_geometry=True, include_presets=True)
             return
 
-        if event_name in ("PlateSelected", "ObjectAdded", "ObjectDeleted", "ObjectTransformed", "ObjectChanged"):
+        if event_name == "PlateSelected":
+            with self._lock:
+                self._snapshot_stale = True
+                self._baseline_slice = None
+                self._slice_delta = None
+            self._maybe_refresh_on_lifecycle(include_geometry=True, include_presets=False)
+            return
+
+        if event_name in ("ObjectAdded", "ObjectDeleted", "ObjectTransformed", "ObjectChanged"):
             with self._lock:
                 self._snapshot_stale = True
             self._maybe_refresh_on_lifecycle(include_geometry=True, include_presets=False)

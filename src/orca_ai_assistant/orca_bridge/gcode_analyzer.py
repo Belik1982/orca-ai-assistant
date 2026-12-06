@@ -36,6 +36,10 @@ _RE_TOWER_G = re.compile(
 )
 _RE_TOTAL_LAYERS = re.compile(r";\s*total layer number\s*[:=]\s*(\d+)", re.IGNORECASE)
 _RE_MAX_Z_COMMENT = re.compile(r";\s*(?:Z_HEIGHT|max_z_height)\s*[:=]\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
+_RE_END_GCODE_MARKER = re.compile(
+    r";\s*(?:EXECUTABLE_BLOCK_END|machine_end_gcode|filament end gcode|={3,}.*end gcode)",
+    re.IGNORECASE,
+)
 _RE_FILAMENT_CHANGES_COMMENT = re.compile(r";\s*total filament change\s*[:=]\s*(\d+)", re.IGNORECASE)
 _RE_TOOL_CMD = re.compile(r"^T(\d+)\b")
 
@@ -104,7 +108,9 @@ def _summarize_gcode_lines(
 
     layer_count = 0
     declared_layers = 0
-    max_z = 0.0
+    declared_max_z = 0.0
+    move_max_z = 0.0
+    in_end_gcode = False
     m104_set: set[str] = set()
     m140_set: set[str] = set()
     has_pause = False
@@ -137,10 +143,14 @@ def _summarize_gcode_lines(
                 layer_count += 1
                 continue
 
+            if _RE_END_GCODE_MARKER.search(s):
+                in_end_gcode = True
+                continue
+
             m_z = _RE_MAX_Z_COMMENT.match(s)
             if m_z:
                 try:
-                    max_z = max(max_z, float(m_z.group(1)))
+                    declared_max_z = max(declared_max_z, float(m_z.group(1)))
                 except ValueError:
                     pass
                 continue
@@ -231,13 +241,13 @@ def _summarize_gcode_lines(
                     pass
         elif s.startswith(("M600", "M25", "PAUSE")):
             has_pause = True
-        elif s.startswith(("G0 ", "G1 ")) and "Z" in s:
+        elif not in_end_gcode and s.startswith(("G0 ", "G1 ")) and "Z" in s:
             m_zm = _RE_Z_MOVE.search(s)
             if m_zm:
                 try:
                     zv = float(m_zm.group(1))
                     if 0.0 <= zv <= 2000.0:
-                        max_z = max(max_z, zv)
+                        move_max_z = max(move_max_z, zv)
                 except ValueError:
                     pass
         else:
@@ -269,6 +279,7 @@ def _summarize_gcode_lines(
         except ValueError:
             return 0.0
 
+    final_max_z = declared_max_z if declared_max_z > 0.0 else move_max_z
     tail_list = list(tail_lines)
     return {
         "ok": True,
@@ -287,7 +298,7 @@ def _summarize_gcode_lines(
         "header_comments": head_lines[:60],
         "footer_comments": tail_list[-80:],
         "layer_count": final_layers,
-        "max_z": round(max_z, 2),
+        "max_z": round(final_max_z, 2),
         "m104_temps": sorted(m104_set, key=_float_sort_key),
         "m140_temps": sorted(m140_set, key=_float_sort_key),
         "has_m600_pause": has_pause,

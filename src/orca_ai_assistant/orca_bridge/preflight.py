@@ -10,11 +10,27 @@ from .gcode_codec import lint_custom_gcode
 def _to_float(val: Any, default: float = 0.0) -> float:
     if val is None:
         return default
+    if isinstance(val, (list, tuple)):
+        if not val:
+            return default
+        val = val[0]
     s = str(val).strip()
     if not s:
         return default
+    if "," in s or ";" in s:
+        for part in s.replace(";", ",").split(","):
+            tok = part.strip().strip('"').strip("'")
+            if tok and tok.lower() != "nil":
+                s = tok
+                break
+        else:
+            return default
+    else:
+        s = s.strip('"').strip("'")
     if s.endswith("%"):
         s = s[:-1].strip()
+    if not s or s.lower() == "nil":
+        return default
     try:
         return float(s)
     except ValueError:
@@ -111,6 +127,26 @@ def run_preflight_checks(
             "close_fan_first_layers": fv.get("close_fan_the_first_x_layers", ""),
         }]
 
+    used_slot_nums: set[int] = set()
+    for o in objects:
+        if not isinstance(o, dict):
+            continue
+        for eid in (o.get("extruder_ids") or []):
+            iv = _to_int(eid, 0)
+            if iv > 0:
+                used_slot_nums.add(iv)
+        obj_ov = o.get("object_overrides")
+        if isinstance(obj_ov, dict) and obj_ov.get("extruder") is not None:
+            iv = _to_int(obj_ov.get("extruder"), 0)
+            if iv > 0:
+                used_slot_nums.add(iv)
+
+    if used_slot_nums and not bool(plate_d.get("is_mm_painted", False)):
+        matched_slots = [s for s in slots if _to_int(s.get("slot"), 1) in used_slot_nums]
+        active_slots = matched_slots if matched_slots else slots
+    else:
+        active_slots = slots
+
     checks: list[dict[str, Any]] = []
     penalty = 0
 
@@ -191,6 +227,36 @@ def run_preflight_checks(
                 _fix_item("brim_width", "5", l),
             ],
         )
+    elif brim_type == "auto_brim":
+        tiny_base_objs = [
+            o for o in objects
+            if _to_float(o.get("bed_contact_mm2", 9999.0), 9999.0) < 30.0
+            and _to_float(o.get("size_z", 0.0)) > 10.0
+        ]
+        if tiny_base_objs:
+            o0 = min(tiny_base_objs, key=lambda o: _to_float(o.get("bed_contact_mm2", 9999.0), 9999.0))
+            add_check(
+                "tiny_bed_contact_auto_brim",
+                "warn",
+                "adhesion",
+                tr(
+                    l,
+                    "Крошечный контакт со столом при Auto Brim",
+                    "Крихітний контакт зі столом при Auto Brim",
+                    "Tiny Bed Contact With Auto Brim",
+                ),
+                tr(
+                    l,
+                    f"«{o0.get('name')}»: контакт 1-го слоя всего {_to_float(o0.get('bed_contact_mm2')):.1f} мм² при высоте {_to_float(o0.get('size_z')):.1f} мм. Режим auto_brim часто пропускает невысокие детали — надёжнее включить outer_only.",
+                    f"«{o0.get('name')}»: контакт 1-го шару лише {_to_float(o0.get('bed_contact_mm2')):.1f} мм² при висоті {_to_float(o0.get('size_z')):.1f} мм. Режим auto_brim часто пропускає невисокі деталі — надійніше увімкнути outer_only.",
+                    f'"{o0.get("name")}": first-layer contact is only {_to_float(o0.get("bed_contact_mm2")):.1f} mm² at height {_to_float(o0.get("size_z")):.1f} mm. auto_brim often skips shorter parts — switch to outer_only.',
+                ),
+                10,
+                fix=[
+                    _fix_item("brim_type", "outer_only", l),
+                    _fix_item("brim_width", "5", l),
+                ],
+            )
 
     # --- 3. Tall / narrow part stability (H/B >= 2.8 & Z >= 40) ---
     infill_pattern = str(fv.get("sparse_infill_pattern") or "").strip().lower()
@@ -270,9 +336,9 @@ def run_preflight_checks(
         )
 
     # --- 6. Multi-slot AMS material / thermal clash ---
-    if len(slots) >= 2:
+    if len(active_slots) >= 2:
         slot_summaries = []
-        for s in slots:
+        for s in active_slots:
             fam = _material_family(str(s.get("type") or ""))
             nt = _to_float(s.get("nozzle_temp"), 0.0)
             bt = _to_float(s.get("bed_temp"), 0.0)
@@ -310,7 +376,7 @@ def run_preflight_checks(
     curr_bed = str(fv.get("curr_bed_type") or "").strip()
     is_cool_plate = "cool" in curr_bed.lower()
 
-    for s in slots:
+    for s in active_slots:
         slot_num = int(s.get("slot") or 1)
         fam = _material_family(str(s.get("type") or ""))
         nt = _to_float(s.get("nozzle_temp"), 0.0)
@@ -424,9 +490,15 @@ def run_preflight_checks(
         _to_float(fv.get("inner_wall_speed", 0.0)),
         _to_float(fv.get("sparse_infill_speed", 0.0)),
     )
-    mvs_limit = _to_float(
-        (slots[0].get("max_volumetric_speed") if slots else None) or fv.get("filament_max_volumetric_speed"),
-        0.0,
+    mvs_candidates = [
+        _to_float(s.get("max_volumetric_speed"), 0.0)
+        for s in active_slots
+    ]
+    positive_mvs = [v for v in mvs_candidates if v > 0.0]
+    mvs_limit = (
+        min(positive_mvs)
+        if positive_mvs
+        else _to_float(fv.get("filament_max_volumetric_speed"), 0.0)
     )
     if layer_h > 0 and peak_speed > 0 and mvs_limit > 0:
         est_flow = line_w * layer_h * peak_speed
@@ -507,7 +579,7 @@ def run_preflight_checks(
             )
 
     # --- 12. Cooling disabled too long / too weak for PLA ---
-    for s in slots:
+    for s in active_slots:
         slot_num = int(s.get("slot") or 1)
         fam = _material_family(str(s.get("type") or ""))
         if fam != "PLA":

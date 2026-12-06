@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.1.1] - 2026-12-06
+### Fixed
+- **Active-Plate Filtering (`geometry.py`)**: Filtered `orca.host.model().objects()` instances by active `current_plate_index()` using `PartPlateList` layout math (`1.2 * bed_size` stride from `printable_area`) with safe fallback when bed bounds or transforms are unavailable, plus `project_object_count` and `active_plate_filtered` metadata.
+- **Pre-Flight Comma-Separated Vector Parsing (`preflight.py`)**: Updated `_to_float` to extract the first numeric token from comma/semicolon-separated multi-extruder config strings (`"220,220"`, `"150,150,150"`, `"21,40"`, `"100,100"`) instead of failing to `0.0`.
+- **Active-Plate AMS Slot Scoping & `auto_brim` Tiny Contact Warning (`preflight.py`)**: Scoped AMS material clash, thermal, volumetric flow, and PLA cooling rules to filament slots actually used on the active plate (when `extruder_ids` are present and not multi-material painted), and added `tiny_bed_contact_auto_brim` warning (`< 30 mm²` at `size_z > 10 mm`) recommending `outer_only`.
+- **G-code `max_z` Parking Fix & `PlateSelected` Baseline Reset (`gcode_analyzer.py`, `controller.py`)**: Prevented end G-code Z parking moves (`G1 Z...` after `;======== ... end gcode` / `; EXECUTABLE_BLOCK_END` / `; machine_end_gcode`) from inflating `max_z`, and cleared `_baseline_slice` / `_slice_delta` when switching plates (`PlateSelected`).
+
 ## [3.0.1] - 2026-11-25
 ### Fixed
 - **Anthropic Adaptive Thinking (`claude-opus-5-5` / 5.x / 4.7+)**: Passed `output_config.effort` (or `thinking: {"type": "disabled"}` for `"none"` mode), ensured automatic `max_tokens` headroom (8192 for `low`, 16384 for `medium`/`high`/`auto`) so hidden reasoning no longer exhausts a 4096-token budget, stripped rejected `output_config`/`thinking` cleanly on HTTP 400, and added automatic recovery retry when Anthropic returns an omitted-thinking-only / `max_tokens` response with empty text.

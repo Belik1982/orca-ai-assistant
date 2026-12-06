@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import math
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
 
 from ..core.constants import norm_lang, tr
+
+_RE_XY_PAIR = re.compile(r"(-?\d+(?:\.\d+)?)\s*[xX]\s*(-?\d+(?:\.\d+)?)")
 
 
 def _ensure_orca_packages_on_path() -> None:
@@ -267,6 +271,176 @@ def _extract_bbox_size(bb: Any) -> tuple[float, float, float]:
     return 0.0, 0.0, 0.0
 
 
+def _extract_xy_from_point(pt: Any) -> tuple[float, float] | None:
+    if pt is None:
+        return None
+    if hasattr(pt, "x") and hasattr(pt, "y"):
+        return float(pt.x), float(pt.y)
+    if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+        return float(pt[0]), float(pt[1])
+    return None
+
+
+def _parse_printable_area_bounds(raw: Any) -> tuple[float, float, float, float] | None:
+    """Parse OrcaSlicer `printable_area` polygon into `(min_x, min_y, max_x, max_y)`."""
+    if raw is None:
+        return None
+    pts: list[tuple[float, float]] = []
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            xy = _extract_xy_from_point(item)
+            if xy is not None:
+                pts.append(xy)
+            else:
+                for mx, my in _RE_XY_PAIR.findall(str(item)):
+                    pts.append((float(mx), float(my)))
+    else:
+        for mx, my in _RE_XY_PAIR.findall(str(raw)):
+            pts.append((float(mx), float(my)))
+
+    if len(pts) < 2:
+        return None
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    if max_x <= min_x or max_y <= min_y:
+        return None
+    return min_x, min_y, max_x, max_y
+
+
+def _read_bed_bounds() -> tuple[float, float, float, float] | None:
+    if orca is None or getattr(orca, "host", None) is None:
+        return None
+    try:
+        bundle_fn = getattr(orca.host, "preset_bundle", None)
+        if not callable(bundle_fn):
+            return None
+        bundle = bundle_fn()
+        if bundle is None:
+            return None
+        raw = bundle.full_config_value("printable_area")
+        return _parse_printable_area_bounds(raw)
+    except Exception:
+        return None
+
+
+def _extract_instance_xy_center(inst: Any) -> tuple[float, float] | None:
+    """Return world XY center of a ModelInstance via bounding_box() or matrix()."""
+    if inst is None:
+        return None
+    try:
+        bb_fn = getattr(inst, "bounding_box", None)
+        bb = bb_fn() if callable(bb_fn) else bb_fn
+        if bb is not None:
+            b_min = bb.min() if callable(getattr(bb, "min", None)) else getattr(bb, "min", None)
+            b_max = bb.max() if callable(getattr(bb, "max", None)) else getattr(bb, "max", None)
+            p_min = _extract_xy_from_point(b_min)
+            p_max = _extract_xy_from_point(b_max)
+            if p_min is not None and p_max is not None:
+                return 0.5 * (p_min[0] + p_max[0]), 0.5 * (p_min[1] + p_max[1])
+            ctr = bb.center() if callable(getattr(bb, "center", None)) else getattr(bb, "center", None)
+            p_ctr = _extract_xy_from_point(ctr)
+            if p_ctr is not None:
+                return p_ctr
+    except Exception:
+        pass
+    try:
+        mat_fn = getattr(inst, "matrix", None)
+        mat = mat_fn() if callable(mat_fn) else mat_fn
+        if mat is not None:
+            return float(mat[0][3]), float(mat[1][3])
+    except Exception:
+        pass
+    return None
+
+
+def filter_instances_for_active_plate(
+    objs: list[Any],
+    plate_index: int,
+    bed_bounds: tuple[float, float, float, float] | None,
+) -> tuple[list[tuple[Any, list[Any]]], bool]:
+    """Filter ModelObject instances to only those located on `plate_index`.
+
+    Uses OrcaSlicer's `PartPlateList` layout math (`LOGICAL_PART_PLATE_GAP = 0.2`,
+    so plate stride is `1.2 * bed_size` and rows step downward in `-Y`).
+    Falls back to returning all objects unfiltered when bed bounds or instance
+    coordinates are unavailable.
+    """
+    if not objs or bed_bounds is None:
+        return [(o, list(getattr(o, "instances", lambda: [])() or [])) for o in objs], False
+
+    min_x, min_y, max_x, max_y = bed_bounds
+    bed_w = max_x - min_x
+    bed_d = max_y - min_y
+    if bed_w <= 0.0 or bed_d <= 0.0:
+        return [(o, list(getattr(o, "instances", lambda: [])() or [])) for o in objs], False
+
+    stride_x = bed_w * 1.2
+    stride_y = bed_d * 1.2
+    bed_cx = 0.5 * (min_x + max_x)
+    bed_cy = 0.5 * (min_y + max_y)
+
+    scanned: list[tuple[Any, list[tuple[Any, tuple[float, float] | None, bool]]]] = []
+    positioned_pts: list[tuple[tuple[float, float], bool]] = []
+
+    for obj in objs:
+        insts = list(getattr(obj, "instances", lambda: [])() or [])
+        inst_rows: list[tuple[Any, tuple[float, float] | None, bool]] = []
+        for inst in insts:
+            xy = _extract_instance_xy_center(inst)
+            printable = True
+            try:
+                ip_attr = getattr(inst, "is_printable", None)
+                if ip_attr is not None:
+                    printable = bool(ip_attr() if callable(ip_attr) else ip_attr)
+            except Exception:
+                printable = True
+            inst_rows.append((inst, xy, printable))
+            if xy is not None:
+                positioned_pts.append((xy, printable))
+        scanned.append((obj, inst_rows))
+
+    if not positioned_pts:
+        return [(o, [r[0] for r in rows]) for o, rows in scanned], False
+
+    grid_source = [xy for xy, pr in positioned_pts if pr] or [xy for xy, _ in positioned_pts]
+    max_col = 0
+    max_row = 0
+    for cx, cy in grid_source:
+        col = int(round((cx - bed_cx) / stride_x))
+        row = int(round((bed_cy - cy) / stride_y))
+        if col >= 0 and row >= 0:
+            if col > max_col:
+                max_col = col
+            if row > max_row:
+                max_row = row
+
+    pidx = max(0, int(plate_index))
+    plate_cols = max(1, max_col + 1, max_row + 1, math.ceil(math.sqrt(pidx + 1)))
+    target_col = pidx % plate_cols
+    target_row = pidx // plate_cols
+
+    ox = target_col * stride_x
+    oy = -target_row * stride_y
+    margin_x = bed_w * 0.09
+    margin_y = bed_d * 0.09
+    x_lo, x_hi = min_x + ox - margin_x, max_x + ox + margin_x
+    y_lo, y_hi = min_y + oy - margin_y, max_y + oy + margin_y
+
+    filtered: list[tuple[Any, list[Any]]] = []
+    for obj, inst_rows in scanned:
+        kept = [
+            inst
+            for inst, xy, _ in inst_rows
+            if xy is not None and x_lo <= xy[0] <= x_hi and y_lo <= xy[1] <= y_hi
+        ]
+        if kept:
+            filtered.append((obj, kept))
+
+    return filtered, True
+
+
 def inspect_plate_geometry(lang: str = "ru") -> dict[str, Any]:
     """
     Inspect all objects on the active OrcaSlicer build plate with full NumPy
@@ -281,6 +455,8 @@ def inspect_plate_geometry(lang: str = "ru") -> dict[str, Any]:
         "is_mm_painted": False,
         "is_fuzzy_skin_painted": False,
         "object_count": 0,
+        "project_object_count": 0,
+        "active_plate_filtered": False,
         "total_instances": 0,
         "total_volume_cm3": 0.0,
         "total_triangles": 0,
@@ -303,6 +479,8 @@ def inspect_plate_geometry(lang: str = "ru") -> dict[str, Any]:
             fn = getattr(model, "current_plate_index", None)
             if callable(fn):
                 summary["plate_index"] = int(fn())
+            elif fn is not None:
+                summary["plate_index"] = int(fn)
         except Exception:
             pass
         try:
@@ -324,17 +502,26 @@ def inspect_plate_geometry(lang: str = "ru") -> dict[str, Any]:
         except Exception:
             pass
 
-        objs = list(model.objects() or [])
-        if not objs:
+        all_objs = list(model.objects() or [])
+        summary["project_object_count"] = len(all_objs)
+        if not all_objs:
+            return summary
+
+        active_pairs, was_filtered = filter_instances_for_active_plate(
+            all_objs,
+            summary["plate_index"],
+            _read_bed_bounds(),
+        )
+        summary["active_plate_filtered"] = was_filtered
+        if not active_pairs:
             return summary
 
         summary["has_model"] = True
-        summary["object_count"] = len(objs)
+        summary["object_count"] = len(active_pairs)
 
-        for idx, obj in enumerate(objs, start=1):
+        for idx, (obj, instances) in enumerate(active_pairs, start=1):
             default_obj_name = tr(l, f"Объект #{idx}", f"Об'єкт #{idx}", f"Object #{idx}")
             obj_name = str(getattr(obj, "name", "") or default_obj_name)
-            instances = list(obj.instances() or [])
             inst_count = max(1, len(instances))
             first_inst_mat = None
             size_x = size_y = size_z = 0.0
