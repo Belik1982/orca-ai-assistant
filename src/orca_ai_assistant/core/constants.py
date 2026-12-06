@@ -4,7 +4,7 @@ import os
 from typing import Any
 
 PLUGIN_ID = "orca-ai-assistant"
-PLUGIN_VERSION = "3.1.1"
+PLUGIN_VERSION = "3.2.0"
 SUPPORTED_LANGUAGES = ("ru", "uk", "en")
 MCP_DEFAULT_HOST = "127.0.0.1"
 MCP_DEFAULT_PORT = 18765

@@ -1,5 +1,13 @@
 # Changelog
 
+## [3.2.0] - 2026-12-06
+### Added
+- **Pure-NumPy Hybrid Orthographic PNG Preview (`mesh_renderer.py`, MCP `render_plate_preview`)**: Zero-dependency hybrid rasterizer (vectorized z-buffered centroid splat for high-poly organic meshes + exact barycentric rasterization for low-poly CAD faces) returning MCP `ImageContent` with Top / Front / Side / Bottom views and color-coded overhangs/bed contact.
+- **Thread-Safe Host Mesh Snapshot (`geometry.py`)**: Added `_ORCA_HOST_LOCK` + `snapshot_active_plate_meshes()` so C++ `orca.host` reads/copies are serialized while heavy NumPy math and rendering run outside the lock.
+- **Orientation Detector (`geometry.py`, `preflight.py`, `prompts.py`)**: Detects tilted planar faces (`5–55°`) and large avoidable `>60°` orthogonal overhangs (filtering out pure organic meshes to avoid false positives) with `painted_warning` alerts.
+- **G-code Physics Audit (`gcode_analyzer.py`, `preflight.py`)**: Stream-analyzes OrcaSlicer 2.5 comments (`; CHANGE_LAYER`, `;LAYER_CHANGE`, `; FEATURE:`, `; LINE_WIDTH:`, `; LAYER_HEIGHT:`) with per-plate `.gcode.3mf` resets, Bambu `T1000`/`T255` filtering, grouped retraction density per 10 mm, `Outer wall` speed variance (excluding `Overhang wall`, alerting on Silk PLA), and p99 linear volumetric flow.
+- **Hardware-Safe Limits Guard (`presets.py`, `controller.py`, `mcp/server.py`)**: Reads live `machine_max_speed_*`, `machine_max_acceleration_*`, and slot `nozzle_temperature_range_*` before batch commit; rejects `machine_max_*` writes and extreme temps (`>350°C` nozzle / `>130°C` bed) unless `force=true`, warns on speed/accel excess without silent clamping, and bypasses guards on Undo and Snapshot Restore.
+
 ## [3.1.1] - 2026-12-06
 ### Fixed
 - **Active-Plate Filtering (`geometry.py`)**: Filtered `orca.host.model().objects()` instances by active `current_plate_index()` using `PartPlateList` layout math (`1.2 * bed_size` stride from `printable_area`) with safe fallback when bed bounds or transforms are unavailable, plus `project_object_count` and `active_plate_filtered` metadata.

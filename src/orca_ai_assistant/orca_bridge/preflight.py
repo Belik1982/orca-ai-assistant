@@ -673,6 +673,88 @@ def run_preflight_checks(
                 18 if lvl == "danger" else 8,
             )
 
+    # --- 15. High-confidence orientation hints ---
+    orient_hints = plate_d.get("orientation_hints") if isinstance(plate_d.get("orientation_hints"), list) else []
+    if orient_hints:
+        top_hint = orient_hints[0] if isinstance(orient_hints[0], dict) else {}
+        extra_cnt = max(0, len(orient_hints) - 1)
+        more_note = (
+            tr(l, f" (и ещё {extra_cnt} дет.)", f" (і ще {extra_cnt} дет.)", f" (+{extra_cnt} more)")
+            if extra_cnt > 0
+            else ""
+        )
+        advice = str(top_hint.get("advice") or "")
+        add_check(
+            "suboptimal_orientation",
+            "warn",
+            "geometry",
+            tr(
+                l,
+                f"Неоптимальная ориентация деталей{more_note}",
+                f"Неоптимальна орієнтація деталей{more_note}",
+                f"Suboptimal Part Orientation{more_note}",
+            ),
+            advice or tr(
+                l,
+                "Обнаружены детали с наклонённой плоской гранью или крупными нависаниями, которые уменьшатся после переворота (клавиша F / Auto-orient).",
+                "Виявлено деталі з нахиленою плоскою гранню або великими нависаннями, які зменшаться після повороту (клавіша F / Auto-orient).",
+                "Parts with tilted planar faces or large avoidable overhangs were detected — use Place on Face (F) or Auto-Orient.",
+            ),
+            8,
+        )
+
+    # --- 16. G-code Physics Audit (retraction density & Silk gloss banding) ---
+    physics = last_slice.get("physics") if isinstance(last_slice, dict) else None
+    if isinstance(physics, dict):
+        retract_peak = _to_int(physics.get("retraction_peak_per_10mm"), 0)
+        if retract_peak >= 25:
+            add_check(
+                "high_retraction_density",
+                "warn",
+                "slice",
+                tr(
+                    l,
+                    f"Высокая плотность ретрактов ({retract_peak} на 10 мм)",
+                    f"Висока щільність ретрактів ({retract_peak} на 10 мм)",
+                    f"High Retraction Density ({retract_peak} per 10mm)",
+                ),
+                tr(
+                    l,
+                    f"Пик {retract_peak} ретрактов на 10 мм прутка — риск перетирания нити или пробки (heat creep). Проверьте длину ретракта или снижение заполнения/комбинга.",
+                    f"Пік {retract_peak} ретрактів на 10 мм філаменту — ризик перетирання нитки або корку (heat creep). Перевірте довжину ретракту.",
+                    f"Peak {retract_peak} retractions per 10mm filament window — risk of filament grinding or heat creep.",
+                ),
+                10,
+            )
+
+        ow_ratio = _to_float(physics.get("outer_wall_speed_ratio"), 0.0)
+        has_silk_slot = any(
+            "silk" in str(s.get("name") or "").lower() or "silk" in str(s.get("type") or "").lower()
+            for s in active_slots
+        )
+        if ow_ratio >= 2.2 and has_silk_slot:
+            ow_p10 = _to_float(physics.get("outer_wall_speed_p10"), 0.0)
+            ow_p90 = _to_float(physics.get("outer_wall_speed_p90"), 0.0)
+            add_check(
+                "outer_wall_speed_variance",
+                "warn",
+                "slice",
+                tr(
+                    l,
+                    f"Разброс скорости внешней стенки для Silk PLA ({ow_p10:g}–{ow_p90:g} мм/с)",
+                    f"Розкид швидкості зовнішньої стінки для Silk PLA ({ow_p10:g}–{ow_p90:g} мм/с)",
+                    f"Outer Wall Speed Variance on Silk PLA ({ow_p10:g}–{ow_p90:g} mm/s)",
+                ),
+                tr(
+                    l,
+                    f"Скорость внешней стенки колеблется в {ow_ratio:g}× ({ow_p10:g}–{ow_p90:g} мм/с) — на Silk PLA это даёт матово-глянцевые полосы. Выровняйте outer_wall_speed (~50–60 мм/с).",
+                    f"Швидкість зовнішньої стінки коливається у {ow_ratio:g}× ({ow_p10:g}–{ow_p90:g} мм/с) — на Silk PLA це дає матово-глянсові смуги. Вирівняйте outer_wall_speed (~50–60 мм/с).",
+                    f"Outer wall speed varies {ow_ratio:g}× ({ow_p10:g}–{ow_p90:g} mm/s), causing matte/gloss banding on Silk PLA. Lower/stabilize outer_wall_speed (~50–60 mm/s).",
+                ),
+                6,
+                fix=[_fix_item("outer_wall_speed", "55", l)],
+            )
+
     # Summary scoring
     score = max(0, min(100, 100 - penalty))
     danger_cnt = sum(1 for c in checks if c["level"] == "danger")

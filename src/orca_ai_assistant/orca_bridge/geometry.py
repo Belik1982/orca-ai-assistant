@@ -4,12 +4,20 @@ import math
 import os
 import re
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
 from ..core.constants import norm_lang, tr
 
 _RE_XY_PAIR = re.compile(r"(-?\d+(?:\.\d+)?)\s*[xX]\s*(-?\d+(?:\.\d+)?)")
+_ORCA_HOST_LOCK = threading.RLock()
+
+BED_CONTACT_Z_TOL = 0.30
+OVERHANG_Z_MARGIN = 0.35
+OVERHANG_45_NZ = -0.7071
+OVERHANG_60_NZ = -0.8660
+FLAT_TOP_NZ = 0.95
 
 
 def _ensure_orca_packages_on_path() -> None:
@@ -193,12 +201,12 @@ def analyze_object_meshes_numpy(
         total_area += float(np.sum(areas))
         total_vol_mm3 += float(part["vol_mm3"])
 
-        bed_mask = (tri_z_max <= (obj_z_min + 0.30)) & (nz < -0.5)
+        bed_mask = (tri_z_max <= (obj_z_min + BED_CONTACT_Z_TOL)) & (nz < -0.5)
         bed_contact_area += float(np.sum(areas[bed_mask]))
 
-        above_first_layer = tri_z_min > (obj_z_min + 0.35)
-        overhang_45_mask = above_first_layer & (nz < -0.7071)
-        overhang_60_mask = above_first_layer & (nz < -0.8660)
+        above_first_layer = tri_z_min > (obj_z_min + OVERHANG_Z_MARGIN)
+        overhang_45_mask = above_first_layer & (nz < OVERHANG_45_NZ)
+        overhang_60_mask = above_first_layer & (nz < OVERHANG_60_NZ)
 
         overhang_45_area += float(np.sum(areas[overhang_45_mask]))
         overhang_60_area += float(np.sum(areas[overhang_60_mask]))
@@ -441,22 +449,434 @@ def filter_instances_for_active_plate(
     return filtered, True
 
 
-def inspect_plate_geometry(lang: str = "ru") -> dict[str, Any]:
+def detect_orientation_issues(
+    volume_items: list[dict[str, Any]],
+    bed_contact_mm2: float,
+    overhang_60_mm2: float,
+    total_surface_mm2: float,
+    *,
+    obj_name: str,
+    support_painted: bool = False,
+    seam_painted: bool = False,
+    lang: str = "ru",
+) -> dict[str, Any] | None:
+    """Detect high-confidence tilted planar faces or clearly better orthogonal orientations.
+
+    Skips pure organic/sculptural meshes (`planar_share < 0.15` for orthogonal check)
+    to avoid false positives on figurines.
     """
-    Inspect all objects on the active OrcaSlicer build plate with full NumPy
-    3D geometry analysis, overhang detection, per-part AMS extruder slots,
-    and per-object / modifier setting overrides.
-    """
+    if np is None or not volume_items or total_surface_mm2 <= 0.0:
+        return None
     l = norm_lang(lang)
-    summary: dict[str, Any] = {
+
+    all_n: list[Any] = []
+    all_a: list[Any] = []
+    all_c: list[Any] = []
+
+    for item in volume_items:
+        try:
+            verts = np.asarray(item["vertices"], dtype=np.float64)
+            tris = np.asarray(item["triangles"], dtype=np.int32)
+            if verts.ndim != 2 or verts.shape[1] != 3 or tris.ndim != 2 or tris.shape[1] != 3 or len(tris) == 0:
+                continue
+            mat = item.get("matrix")
+            m4 = np.asarray(mat, dtype=np.float64) if mat is not None else np.eye(4, dtype=np.float64)
+            if m4.shape != (4, 4):
+                m4 = np.eye(4, dtype=np.float64)
+            rot = m4[:3, :3]
+            trans = m4[:3, 3]
+            det = float(np.linalg.det(rot))
+            t_verts = verts @ rot.T + trans
+            v0 = t_verts[tris[:, 0]]
+            v1 = t_verts[tris[:, 1]]
+            v2 = t_verts[tris[:, 2]]
+            cross_vec = np.cross(v1 - v0, v2 - v0)
+            if det < 0.0:
+                cross_vec = -cross_vec
+            norms = np.linalg.norm(cross_vec, axis=1)
+            valid = norms > 1e-7
+            if not np.any(valid):
+                continue
+            n_unit = cross_vec[valid] / norms[valid, None]
+            areas = 0.5 * norms[valid]
+            centroids = (v0[valid] + v1[valid] + v2[valid]) / 3.0
+            all_n.append(n_unit)
+            all_a.append(areas)
+            all_c.append(centroids)
+        except Exception:
+            continue
+
+    if not all_n:
+        return None
+
+    N = np.concatenate(all_n, axis=0)
+    A = np.concatenate(all_a, axis=0)
+    C = np.concatenate(all_c, axis=0)
+    raw_sum_a = float(np.sum(A))
+    if raw_sum_a <= 0.0:
+        return None
+
+    if len(N) > 25000:
+        step = max(1, len(N) // 25000)
+        N = N[::step]
+        A = A[::step]
+        C = C[::step]
+        sampled_sum_a = float(np.sum(A))
+        if sampled_sum_a > 0.0:
+            A = A * (raw_sum_a / sampled_sum_a)
+
+    # Planar face clustering (~3 deg normal quantization bins)
+    q_norm = np.round(N * 18.0) / 18.0
+    uniq_n, inv = np.unique(q_norm, axis=0, return_inverse=True)
+    cluster_areas = np.bincount(inv, weights=A)
+    if len(cluster_areas) == 0:
+        return None
+
+    dom_idx = int(np.argmax(cluster_areas))
+    dom_area = float(cluster_areas[dom_idx])
+    planar_share = dom_area / total_surface_mm2
+    paint_note = (
+        tr(
+            l,
+            " (Внимание: поворот сбросит покраску поддержек/шва.)",
+            " (Увага: поворот скине фарбування підтримок/шва.)",
+            " (Note: rotating clears painted supports/seams.)",
+        )
+        if (support_painted or seam_painted)
+        else ""
+    )
+
+    # Detector A: large planar face tilted 5..55 deg from bed while current contact is small
+    min_cluster_area = max(120.0, 0.12 * total_surface_mm2)
+    tilted_candidates = np.where(cluster_areas >= min_cluster_area)[0]
+    best_tilted: tuple[float, float] | None = None
+    for ci in tilted_candidates:
+        c_area = float(cluster_areas[ci])
+        n_c = uniq_n[ci]
+        n_len = float(np.linalg.norm(n_c))
+        if n_len < 1e-6:
+            continue
+        nz_down = float(-n_c[2] / n_len)
+        nz_down = max(-1.0, min(1.0, nz_down))
+        deg = math.degrees(math.acos(nz_down))
+        if 5.0 <= deg <= 55.0 and bed_contact_mm2 < min(120.0, 0.5 * c_area):
+            if best_tilted is None or c_area > best_tilted[0]:
+                best_tilted = (c_area, deg)
+
+    if best_tilted is not None:
+        c_area, deg = best_tilted
+        return {
+            "kind": "tilted_planar_face",
+            "object": obj_name,
+            "tilt_deg": round(deg, 1),
+            "planar_face_mm2": round(c_area, 1),
+            "current_bed_contact_mm2": round(bed_contact_mm2, 1),
+            "painted_warning": bool(support_painted or seam_painted),
+            "advice": tr(
+                l,
+                f"«{obj_name}»: плоская грань ({c_area:.0f} мм²) наклонена на {deg:.0f}° при контакте {bed_contact_mm2:.0f} мм² — уложите на грань клавишей F (Place on Face).{paint_note}",
+                f"«{obj_name}»: плоска грань ({c_area:.0f} мм²) нахилена на {deg:.0f}° при контакті {bed_contact_mm2:.0f} мм² — покладіть на грань клавішею F (Place on Face).{paint_note}",
+                f'"{obj_name}": planar face ({c_area:.0f} mm²) is tilted {deg:.0f}° with only {bed_contact_mm2:.0f} mm² bed contact — use Place on Face (F).{paint_note}',
+            ),
+        }
+
+    # Detector B: better orthogonal orientation (only for non-organic parts with high >60 overhangs)
+    if planar_share < 0.15 or overhang_60_mm2 < 60.0:
+        return None
+
+    rot_specs: tuple[tuple[str, Any, Any], ...] = (
+        ("+90° X", np.array([N[:, 0], -N[:, 2], N[:, 1]]).T, np.array([C[:, 0], -C[:, 2], C[:, 1]]).T),
+        ("-90° X", np.array([N[:, 0], N[:, 2], -N[:, 1]]).T, np.array([C[:, 0], C[:, 2], -C[:, 1]]).T),
+        ("180° X", np.array([N[:, 0], -N[:, 1], -N[:, 2]]).T, np.array([C[:, 0], -C[:, 1], -C[:, 2]]).T),
+        ("+90° Y", np.array([N[:, 2], N[:, 1], -N[:, 0]]).T, np.array([C[:, 2], C[:, 1], -C[:, 0]]).T),
+        ("-90° Y", np.array([-N[:, 2], N[:, 1], N[:, 0]]).T, np.array([-C[:, 2], C[:, 1], C[:, 0]]).T),
+    )
+
+    best_label = ""
+    best_oh60 = overhang_60_mm2
+    best_bed = 0.0
+    for rot_label, rN, rC in rot_specs:
+        rcz = rC[:, 2]
+        rnz = rN[:, 2]
+        z_min = float(np.min(rcz))
+        z_max = float(np.max(rcz))
+        height = max(1.0, z_max - z_min)
+        bed_tol = max(0.5, 0.015 * height)
+        ov_margin = max(0.6, 0.02 * height)
+        cand_bed = float(np.sum(A[(rcz <= z_min + bed_tol) & (rnz < -0.88)]))
+        cand_oh60 = float(np.sum(A[(rcz > z_min + ov_margin) & (rnz < OVERHANG_60_NZ)]))
+        if (cand_oh60 < best_oh60 - 1e-6) or (abs(cand_oh60 - best_oh60) <= 1e-6 and cand_bed > best_bed):
+            best_oh60 = cand_oh60
+            best_bed = cand_bed
+            best_label = rot_label
+
+    if (
+        best_label
+        and best_oh60 <= (overhang_60_mm2 / 3.0)
+        and (overhang_60_mm2 - best_oh60) >= 60.0
+        and best_bed >= max(80.0, 1.5 * bed_contact_mm2)
+    ):
+        return {
+            "kind": "better_orthogonal_orientation",
+            "object": obj_name,
+            "rotation": best_label,
+            "current_overhang_60_mm2": round(overhang_60_mm2, 1),
+            "projected_overhang_60_mm2": round(best_oh60, 1),
+            "projected_bed_contact_mm2": round(best_bed, 1),
+            "painted_warning": bool(support_painted or seam_painted),
+            "advice": tr(
+                l,
+                f"«{obj_name}»: поворот {best_label} (или Auto-orient / клавиша F) снизит критические нависания >60° с {overhang_60_mm2:.0f} до ~{best_oh60:.0f} мм² (контакт ~{best_bed:.0f} мм²).{paint_note}",
+                f"«{obj_name}»: поворот {best_label} (або Auto-orient / клавіша F) зменшить критичні нависання >60° з {overhang_60_mm2:.0f} до ~{best_oh60:.0f} мм² (контакт ~{best_bed:.0f} мм²).{paint_note}",
+                f'"{obj_name}": rotating {best_label} (or Place on Face F / Auto-Orient) cuts critical >60° overhangs from {overhang_60_mm2:.0f} to ~{best_oh60:.0f} mm² (bed contact ~{best_bed:.0f} mm²).{paint_note}',
+            ),
+        }
+
+    return None
+
+
+def snapshot_active_plate_meshes(object_name: str = "") -> dict[str, Any]:
+    """Thread-safe snapshot of active-plate objects, metadata, and copied NumPy meshes.
+
+    Acquires `_ORCA_HOST_LOCK` strictly while reading/copying C++ `orca.host`
+    objects so callers can run heavy NumPy analysis/rendering outside the lock.
+    """
+    snap: dict[str, Any] = {
         "has_model": False,
         "plate_index": 0,
         "material_count": 0,
         "is_mm_painted": False,
         "is_fuzzy_skin_painted": False,
-        "object_count": 0,
         "project_object_count": 0,
         "active_plate_filtered": False,
+        "objects": [],
+    }
+    if orca is None or getattr(orca, "host", None) is None:
+        return snap
+
+    name_filter = str(object_name or "").strip().lower()
+
+    with _ORCA_HOST_LOCK:
+        try:
+            model = orca.host.model()
+            if model is None:
+                return snap
+
+            try:
+                fn = getattr(model, "current_plate_index", None)
+                if callable(fn):
+                    snap["plate_index"] = int(fn())
+                elif fn is not None:
+                    snap["plate_index"] = int(fn)
+            except Exception:
+                pass
+            try:
+                fn = getattr(model, "material_count", None)
+                if callable(fn):
+                    snap["material_count"] = int(fn())
+            except Exception:
+                pass
+            try:
+                fn = getattr(model, "is_mm_painted", None)
+                if callable(fn):
+                    snap["is_mm_painted"] = bool(fn())
+            except Exception:
+                pass
+            try:
+                fn = getattr(model, "is_fuzzy_skin_painted", None)
+                if callable(fn):
+                    snap["is_fuzzy_skin_painted"] = bool(fn())
+            except Exception:
+                pass
+
+            all_objs = list(model.objects() or [])
+            snap["project_object_count"] = len(all_objs)
+            if not all_objs:
+                return snap
+
+            active_pairs, was_filtered = filter_instances_for_active_plate(
+                all_objs,
+                snap["plate_index"],
+                _read_bed_bounds(),
+            )
+            snap["active_plate_filtered"] = was_filtered
+            if not active_pairs:
+                return snap
+
+            snap["has_model"] = True
+            copied_objs: list[dict[str, Any]] = []
+
+            for idx, (obj, instances) in enumerate(active_pairs, start=1):
+                obj_name = str(getattr(obj, "name", "") or f"Object #{idx}")
+                if name_filter and name_filter not in obj_name.lower():
+                    continue
+
+                inst_count = max(1, len(instances))
+                inst_mats: list[Any] = []
+                for inst in instances:
+                    try:
+                        im = inst.matrix()
+                        if im is not None:
+                            inst_mats.append(np.array(im, dtype=np.float64, copy=True) if np is not None else im)
+                    except Exception:
+                        pass
+                first_inst_mat = inst_mats[0] if inst_mats else None
+
+                size_x = size_y = size_z = 0.0
+                if instances:
+                    try:
+                        size_x, size_y, size_z = _extract_bbox_size(instances[0].bounding_box())
+                    except Exception:
+                        pass
+                if size_x == 0.0 and size_y == 0.0:
+                    try:
+                        size_x, size_y, size_z = _extract_bbox_size(obj.raw_mesh_bounding_box())
+                    except Exception:
+                        pass
+
+                object_overrides = _read_config_overrides(obj)
+                modifier_overrides: list[dict[str, Any]] = []
+                extruder_ids_set: set[int] = set()
+                triangles = 0
+                mesh_errors = 0
+                is_manifold = True
+                has_modifiers = False
+                support_painted = False
+                seam_painted = False
+                fallback_vol_cm3 = 0.0
+                numpy_vol_items: list[dict[str, Any]] = []
+
+                for vol in list(obj.volumes() or []):
+                    is_mod_or_special = False
+                    try:
+                        if (
+                            vol.is_modifier()
+                            or vol.is_negative_volume()
+                            or vol.is_support_enforcer()
+                            or vol.is_support_blocker()
+                        ):
+                            has_modifiers = True
+                            is_mod_or_special = True
+                    except Exception:
+                        pass
+
+                    if is_mod_or_special:
+                        mod_ov = _read_config_overrides(vol)
+                        mod_ext = _read_extruder_id(vol)
+                        if mod_ov or mod_ext is not None:
+                            mod_entry: dict[str, Any] = {
+                                "name": str(getattr(vol, "name", "") or "modifier"),
+                                "type": str(getattr(vol, "type", "") or ""),
+                                "overrides": mod_ov,
+                            }
+                            if mod_ext is not None:
+                                mod_entry["extruder_id"] = mod_ext
+                            modifier_overrides.append(mod_entry)
+
+                    try:
+                        if not vol.is_model_part():
+                            continue
+                    except Exception:
+                        pass
+
+                    ext_id = _read_extruder_id(vol)
+                    if ext_id is not None:
+                        extruder_ids_set.add(ext_id)
+
+                    try:
+                        mesh_errors += int(vol.mesh_errors_count() or 0)
+                    except Exception:
+                        pass
+                    try:
+                        if vol.is_fdm_support_painted():
+                            support_painted = True
+                        if vol.is_seam_painted():
+                            seam_painted = True
+                    except Exception:
+                        pass
+
+                    raw_mesh_vol_mm3 = 0.0
+                    try:
+                        m = vol.mesh()
+                        if m is not None:
+                            raw_mesh_vol_mm3 = float(m.volume() or 0.0)
+                            triangles += int(m.triangle_count() or 0)
+                            if not m.is_manifold():
+                                is_manifold = False
+
+                            if np is not None:
+                                v_mat = None
+                                try:
+                                    v_mat = vol.matrix()
+                                except Exception:
+                                    v_mat = None
+                                total_mat = _combine_matrices(v_mat, first_inst_mat)
+                                numpy_vol_items.append({
+                                    "vertices": np.array(m.vertices(), dtype=np.float64, copy=True),
+                                    "triangles": np.array(m.triangles(), dtype=np.int32, copy=True),
+                                    "matrix": total_mat,
+                                    "vol_matrix": np.array(v_mat, dtype=np.float64, copy=True) if v_mat is not None else None,
+                                    "raw_volume_mm3": raw_mesh_vol_mm3 if raw_mesh_vol_mm3 > 0 else None,
+                                })
+                            else:
+                                scale_prod = 1.0
+                                try:
+                                    sf_fn = getattr(vol, "scaling_factor", None)
+                                    sf = sf_fn() if callable(sf_fn) else sf_fn
+                                    if sf is not None:
+                                        if hasattr(sf, "x"):
+                                            scale_prod = abs(float(sf.x) * float(sf.y) * float(sf.z))
+                                        elif isinstance(sf, (list, tuple)) and len(sf) >= 3:
+                                            scale_prod = abs(float(sf[0]) * float(sf[1]) * float(sf[2]))
+                                except Exception:
+                                    scale_prod = 1.0
+                                fallback_vol_cm3 += (raw_mesh_vol_mm3 * scale_prod) / 1000.0
+                    except Exception:
+                        pass
+
+                copied_objs.append({
+                    "index": idx,
+                    "raw_name": str(getattr(obj, "name", "") or ""),
+                    "inst_count": inst_count,
+                    "inst_matrices": inst_mats,
+                    "bbox_size": (size_x, size_y, size_z),
+                    "object_overrides": object_overrides,
+                    "modifier_overrides": modifier_overrides,
+                    "extruder_ids": sorted(extruder_ids_set),
+                    "triangles": triangles,
+                    "mesh_errors": mesh_errors,
+                    "is_manifold": is_manifold,
+                    "has_modifiers": has_modifiers,
+                    "support_painted": support_painted,
+                    "seam_painted": seam_painted,
+                    "fallback_vol_cm3": fallback_vol_cm3,
+                    "numpy_vol_items": numpy_vol_items,
+                })
+
+            snap["objects"] = copied_objs
+        except Exception as exc:
+            snap["error"] = str(exc)
+
+    return snap
+
+
+def inspect_plate_geometry(lang: str = "ru") -> dict[str, Any]:
+    """
+    Inspect all objects on the active OrcaSlicer build plate with full NumPy
+    3D geometry analysis, overhang detection, orientation checks, per-part AMS
+    extruder slots, and per-object / modifier setting overrides.
+    """
+    l = norm_lang(lang)
+    snap = snapshot_active_plate_meshes()
+    summary: dict[str, Any] = {
+        "has_model": bool(snap.get("has_model")),
+        "plate_index": int(snap.get("plate_index") or 0),
+        "material_count": int(snap.get("material_count") or 0),
+        "is_mm_painted": bool(snap.get("is_mm_painted")),
+        "is_fuzzy_skin_painted": bool(snap.get("is_fuzzy_skin_painted")),
+        "object_count": len(snap.get("objects") or []),
+        "project_object_count": int(snap.get("project_object_count") or 0),
+        "active_plate_filtered": bool(snap.get("active_plate_filtered")),
         "total_instances": 0,
         "total_volume_cm3": 0.0,
         "total_triangles": 0,
@@ -464,287 +884,136 @@ def inspect_plate_geometry(lang: str = "ru") -> dict[str, Any]:
         "total_overhang_45_mm2": 0.0,
         "total_overhang_60_mm2": 0.0,
         "objects": [],
+        "orientation_hints": [],
         "warnings": [],
     }
-
-    if orca is None or getattr(orca, "host", None) is None:
+    if snap.get("error"):
+        summary["error"] = snap["error"]
+    if not snap.get("has_model") or not snap.get("objects"):
         return summary
 
-    try:
-        model = orca.host.model()
-        if model is None:
-            return summary
+    for item in snap["objects"]:
+        idx = int(item["index"])
+        default_obj_name = tr(l, f"Объект #{idx}", f"Об'єкт #{idx}", f"Object #{idx}")
+        obj_name = item["raw_name"] or default_obj_name
+        inst_count = int(item["inst_count"])
+        size_x, size_y, size_z = item["bbox_size"]
+        vol_cm3 = float(item["fallback_vol_cm3"])
+        bed_contact_mm2 = 0.0
+        overhang_45_mm2 = 0.0
+        overhang_60_mm2 = 0.0
+        total_surface_mm2 = 0.0
 
-        try:
-            fn = getattr(model, "current_plate_index", None)
-            if callable(fn):
-                summary["plate_index"] = int(fn())
-            elif fn is not None:
-                summary["plate_index"] = int(fn)
-        except Exception:
-            pass
-        try:
-            fn = getattr(model, "material_count", None)
-            if callable(fn):
-                summary["material_count"] = int(fn())
-        except Exception:
-            pass
-        try:
-            fn = getattr(model, "is_mm_painted", None)
-            if callable(fn):
-                summary["is_mm_painted"] = bool(fn())
-        except Exception:
-            pass
-        try:
-            fn = getattr(model, "is_fuzzy_skin_painted", None)
-            if callable(fn):
-                summary["is_fuzzy_skin_painted"] = bool(fn())
-        except Exception:
-            pass
+        numpy_vol_items = item["numpy_vol_items"]
+        geo = analyze_object_meshes_numpy(numpy_vol_items)
+        if geo:
+            size_x = geo["size_x"]
+            size_y = geo["size_y"]
+            size_z = geo["size_z"]
+            vol_cm3 = geo["volume_cm3"]
+            bed_contact_mm2 = geo["bed_contact_mm2"]
+            overhang_45_mm2 = geo["overhang_45_mm2"]
+            overhang_60_mm2 = geo["overhang_60_mm2"]
+            total_surface_mm2 = geo["total_surface_mm2"]
 
-        all_objs = list(model.objects() or [])
-        summary["project_object_count"] = len(all_objs)
-        if not all_objs:
-            return summary
-
-        active_pairs, was_filtered = filter_instances_for_active_plate(
-            all_objs,
-            summary["plate_index"],
-            _read_bed_bounds(),
+        orient_hint = detect_orientation_issues(
+            numpy_vol_items,
+            bed_contact_mm2,
+            overhang_60_mm2,
+            total_surface_mm2,
+            obj_name=obj_name,
+            support_painted=bool(item["support_painted"]),
+            seam_painted=bool(item["seam_painted"]),
+            lang=l,
         )
-        summary["active_plate_filtered"] = was_filtered
-        if not active_pairs:
-            return summary
+        if orient_hint is not None and len(summary["orientation_hints"]) < 10:
+            summary["orientation_hints"].append(orient_hint)
 
-        summary["has_model"] = True
-        summary["object_count"] = len(active_pairs)
+        min_base = max(0.1, min(size_x, size_y))
+        height_ratio = round(size_z / min_base, 2) if (size_x > 0 and size_y > 0) else 0.0
+        overhang_45_pct = round(
+            (overhang_45_mm2 / total_surface_mm2 * 100.0) if total_surface_mm2 > 0 else 0.0, 1
+        )
 
-        for idx, (obj, instances) in enumerate(active_pairs, start=1):
-            default_obj_name = tr(l, f"Объект #{idx}", f"Об'єкт #{idx}", f"Object #{idx}")
-            obj_name = str(getattr(obj, "name", "") or default_obj_name)
-            inst_count = max(1, len(instances))
-            first_inst_mat = None
-            size_x = size_y = size_z = 0.0
+        obj_info: dict[str, Any] = {
+            "name": obj_name,
+            "instances": inst_count,
+            "size_x": round(size_x, 2),
+            "size_y": round(size_y, 2),
+            "size_z": round(size_z, 2),
+            "volume_cm3": round(vol_cm3, 2),
+            "triangles": int(item["triangles"]),
+            "is_manifold": bool(item["is_manifold"]),
+            "mesh_errors": int(item["mesh_errors"]),
+            "bed_contact_mm2": round(bed_contact_mm2, 1),
+            "total_surface_mm2": round(total_surface_mm2, 1),
+            "overhang_45_mm2": round(overhang_45_mm2, 1),
+            "overhang_60_mm2": round(overhang_60_mm2, 1),
+            "overhang_45_pct": overhang_45_pct,
+            "height_to_base_ratio": height_ratio,
+            "has_modifiers": bool(item["has_modifiers"]),
+            "support_painted": bool(item["support_painted"]),
+            "seam_painted": bool(item["seam_painted"]),
+            "extruder_ids": item["extruder_ids"],
+            "object_overrides": item["object_overrides"],
+            "modifier_overrides": item["modifier_overrides"],
+        }
+        if orient_hint is not None:
+            obj_info["orientation_hint"] = orient_hint
+        summary["objects"].append(obj_info)
 
-            if instances:
-                try:
-                    first_inst_mat = instances[0].matrix()
-                except Exception:
-                    first_inst_mat = None
-                try:
-                    size_x, size_y, size_z = _extract_bbox_size(instances[0].bounding_box())
-                except Exception:
-                    pass
+        summary["total_instances"] += inst_count
+        summary["total_volume_cm3"] = round(summary["total_volume_cm3"] + vol_cm3 * inst_count, 2)
+        summary["total_triangles"] += int(item["triangles"]) * inst_count
+        summary["total_bed_contact_mm2"] = round(
+            summary["total_bed_contact_mm2"] + bed_contact_mm2 * inst_count, 1
+        )
+        summary["total_overhang_45_mm2"] = round(
+            summary["total_overhang_45_mm2"] + overhang_45_mm2 * inst_count, 1
+        )
+        summary["total_overhang_60_mm2"] = round(
+            summary["total_overhang_60_mm2"] + overhang_60_mm2 * inst_count, 1
+        )
 
-            if size_x == 0.0 and size_y == 0.0:
-                try:
-                    size_x, size_y, size_z = _extract_bbox_size(obj.raw_mesh_bounding_box())
-                except Exception:
-                    pass
-
-            object_overrides = _read_config_overrides(obj)
-            modifier_overrides: list[dict[str, Any]] = []
-            extruder_ids_set: set[int] = set()
-
-            vol_cm3 = 0.0
-            triangles = 0
-            mesh_errors = 0
-            is_manifold = True
-            has_modifiers = False
-            support_painted = False
-            seam_painted = False
-            bed_contact_mm2 = 0.0
-            overhang_45_mm2 = 0.0
-            overhang_60_mm2 = 0.0
-            total_surface_mm2 = 0.0
-
-            numpy_vol_items: list[dict[str, Any]] = []
-
-            for vol in list(obj.volumes() or []):
-                is_mod_or_special = False
-                try:
-                    if (
-                        vol.is_modifier()
-                        or vol.is_negative_volume()
-                        or vol.is_support_enforcer()
-                        or vol.is_support_blocker()
-                    ):
-                        has_modifiers = True
-                        is_mod_or_special = True
-                except Exception:
-                    pass
-
-                if is_mod_or_special:
-                    mod_ov = _read_config_overrides(vol)
-                    mod_ext = _read_extruder_id(vol)
-                    if mod_ov or mod_ext is not None:
-                        mod_entry: dict[str, Any] = {
-                            "name": str(getattr(vol, "name", "") or "modifier"),
-                            "type": str(getattr(vol, "type", "") or ""),
-                            "overrides": mod_ov,
-                        }
-                        if mod_ext is not None:
-                            mod_entry["extruder_id"] = mod_ext
-                        modifier_overrides.append(mod_entry)
-
-                try:
-                    if not vol.is_model_part():
-                        continue
-                except Exception:
-                    pass
-
-                ext_id = _read_extruder_id(vol)
-                if ext_id is not None:
-                    extruder_ids_set.add(ext_id)
-
-                try:
-                    mesh_errors += int(vol.mesh_errors_count() or 0)
-                except Exception:
-                    pass
-                try:
-                    if vol.is_fdm_support_painted():
-                        support_painted = True
-                    if vol.is_seam_painted():
-                        seam_painted = True
-                except Exception:
-                    pass
-
-                raw_mesh_vol_mm3 = 0.0
-                try:
-                    m = vol.mesh()
-                    if m is not None:
-                        raw_mesh_vol_mm3 = float(m.volume() or 0.0)
-                        triangles += int(m.triangle_count() or 0)
-                        if not m.is_manifold():
-                            is_manifold = False
-
-                        if np is not None:
-                            v_mat = None
-                            try:
-                                v_mat = vol.matrix()
-                            except Exception:
-                                v_mat = None
-                            total_mat = _combine_matrices(v_mat, first_inst_mat)
-                            numpy_vol_items.append({
-                                "vertices": m.vertices(),
-                                "triangles": m.triangles(),
-                                "matrix": total_mat,
-                                "raw_volume_mm3": raw_mesh_vol_mm3 if raw_mesh_vol_mm3 > 0 else None,
-                            })
-                        else:
-                            # Non-numpy fallback: scale raw volume by scaling_factor if available
-                            scale_prod = 1.0
-                            try:
-                                sf_fn = getattr(vol, "scaling_factor", None)
-                                sf = sf_fn() if callable(sf_fn) else sf_fn
-                                if sf is not None:
-                                    if hasattr(sf, "x"):
-                                        scale_prod = abs(float(sf.x) * float(sf.y) * float(sf.z))
-                                    elif isinstance(sf, (list, tuple)) and len(sf) >= 3:
-                                        scale_prod = abs(float(sf[0]) * float(sf[1]) * float(sf[2]))
-                            except Exception:
-                                scale_prod = 1.0
-                            vol_cm3 += (raw_mesh_vol_mm3 * scale_prod) / 1000.0
-                except Exception:
-                    pass
-
-            # Run unified object-level NumPy analysis across all model-part volumes
-            geo = analyze_object_meshes_numpy(numpy_vol_items)
-            if geo:
-                size_x = geo["size_x"]
-                size_y = geo["size_y"]
-                size_z = geo["size_z"]
-                vol_cm3 = geo["volume_cm3"]
-                bed_contact_mm2 = geo["bed_contact_mm2"]
-                overhang_45_mm2 = geo["overhang_45_mm2"]
-                overhang_60_mm2 = geo["overhang_60_mm2"]
-                total_surface_mm2 = geo["total_surface_mm2"]
-
-            min_base = max(0.1, min(size_x, size_y))
-            height_ratio = round(size_z / min_base, 2) if (size_x > 0 and size_y > 0) else 0.0
-            overhang_45_pct = round(
-                (overhang_45_mm2 / total_surface_mm2 * 100.0) if total_surface_mm2 > 0 else 0.0, 1
-            )
-
-            obj_info: dict[str, Any] = {
-                "name": obj_name,
-                "instances": inst_count,
-                "size_x": round(size_x, 2),
-                "size_y": round(size_y, 2),
-                "size_z": round(size_z, 2),
-                "volume_cm3": round(vol_cm3, 2),
-                "triangles": triangles,
-                "is_manifold": is_manifold,
-                "mesh_errors": mesh_errors,
-                "bed_contact_mm2": round(bed_contact_mm2, 1),
-                "total_surface_mm2": round(total_surface_mm2, 1),
-                "overhang_45_mm2": round(overhang_45_mm2, 1),
-                "overhang_60_mm2": round(overhang_60_mm2, 1),
-                "overhang_45_pct": overhang_45_pct,
-                "height_to_base_ratio": height_ratio,
-                "has_modifiers": has_modifiers,
-                "support_painted": support_painted,
-                "seam_painted": seam_painted,
-                "extruder_ids": sorted(extruder_ids_set),
-                "object_overrides": object_overrides,
-                "modifier_overrides": modifier_overrides,
-            }
-            summary["objects"].append(obj_info)
-
-            summary["total_instances"] += inst_count
-            summary["total_volume_cm3"] = round(summary["total_volume_cm3"] + vol_cm3 * inst_count, 2)
-            summary["total_triangles"] += triangles * inst_count
-            summary["total_bed_contact_mm2"] = round(
-                summary["total_bed_contact_mm2"] + bed_contact_mm2 * inst_count, 1
-            )
-            summary["total_overhang_45_mm2"] = round(
-                summary["total_overhang_45_mm2"] + overhang_45_mm2 * inst_count, 1
-            )
-            summary["total_overhang_60_mm2"] = round(
-                summary["total_overhang_60_mm2"] + overhang_60_mm2 * inst_count, 1
-            )
-
-            if not is_manifold or mesh_errors > 0:
-                summary["warnings"].append({
-                    "level": "danger",
-                    "text": tr(
-                        l,
-                        f"«{obj_name}»: незамкнутая сетка (non-manifold) или ошибки геометрии ({mesh_errors} шт.). Рекомендуется выполнить ремонт модели.",
-                        f"«{obj_name}»: незамкнена сітка (non-manifold) або помилки геометрії ({mesh_errors} шт.). Рекомендується виконати ремонт моделі.",
-                        f'"{obj_name}": non-manifold mesh or geometry errors ({mesh_errors}). Mesh repair is recommended.',
-                    ),
-                })
-            if bed_contact_mm2 < 120.0 and size_z > 15.0:
-                summary["warnings"].append({
-                    "level": "warn",
-                    "text": tr(
-                        l,
-                        f"«{obj_name}»: малая площадь контакта первого слоя со столом ({bed_contact_mm2:.0f} мм²) при высоте {size_z:.1f} мм — высокий риск отрыва, рекомендуется кайма (Brim).",
-                        f"«{obj_name}»: мала площа контакту першого шару зі столом ({bed_contact_mm2:.0f} мм²) при висоті {size_z:.1f} мм — високий ризик відриву, рекомендується кайма (Brim).",
-                        f'"{obj_name}": small first-layer bed contact area ({bed_contact_mm2:.0f} mm²) at height {size_z:.1f} mm — detachment risk, Brim is recommended.',
-                    ),
-                })
-            elif height_ratio >= 2.8 and size_z >= 40.0:
-                summary["warnings"].append({
-                    "level": "warn",
-                    "text": tr(
-                        l,
-                        f"«{obj_name}»: высокая и узкая деталь (отношение высоты к базе {height_ratio}:1) — рекомендуется кайма (Brim) и снижение ускорений.",
-                        f"«{obj_name}»: висока та вузька деталь (відношення висоти до бази {height_ratio}:1) — рекомендується кайма (Brim) та зниження прискорень.",
-                        f'"{obj_name}": tall and narrow part (height-to-base ratio {height_ratio}:1) — Brim and reduced accelerations recommended.',
-                    ),
-                })
-            if overhang_60_mm2 > 25.0 or overhang_45_mm2 > 80.0:
-                summary["warnings"].append({
-                    "level": "warn",
-                    "text": tr(
-                        l,
-                        f"«{obj_name}»: обнаружены нависания >45° ({overhang_45_mm2:.0f} мм², {overhang_45_pct}% поверхности; критических >60°: {overhang_60_mm2:.0f} мм²) — проверьте включение поддержек или ориентацию.",
-                        f"«{obj_name}»: виявлено нависання >45° ({overhang_45_mm2:.0f} мм², {overhang_45_pct}% поверхні; критичних >60°: {overhang_60_mm2:.0f} мм²) — перевірте увімкнення підтримок або орієнтацію.",
-                        f'"{obj_name}": overhangs >45° detected ({overhang_45_mm2:.0f} mm², {overhang_45_pct}% surface; critical >60°: {overhang_60_mm2:.0f} mm²) — check supports or part orientation.',
-                    ),
-                })
-    except Exception as exc:
-        summary["error"] = str(exc)
+        if not item["is_manifold"] or item["mesh_errors"] > 0:
+            summary["warnings"].append({
+                "level": "danger",
+                "text": tr(
+                    l,
+                    f"«{obj_name}»: незамкнутая сетка (non-manifold) или ошибки геометрии ({item['mesh_errors']} шт.). Рекомендуется выполнить ремонт модели.",
+                    f"«{obj_name}»: незамкнена сітка (non-manifold) або помилки геометрії ({item['mesh_errors']} шт.). Рекомендується виконати ремонт моделі.",
+                    f'"{obj_name}": non-manifold mesh or geometry errors ({item["mesh_errors"]}). Mesh repair is recommended.',
+                ),
+            })
+        if bed_contact_mm2 < 120.0 and size_z > 15.0:
+            summary["warnings"].append({
+                "level": "warn",
+                "text": tr(
+                    l,
+                    f"«{obj_name}»: малая площадь контакта первого слоя со столом ({bed_contact_mm2:.0f} мм²) при высоте {size_z:.1f} мм — высокий риск отрыва, рекомендуется кайма (Brim).",
+                    f"«{obj_name}»: мала площа контакту першого шару зі столом ({bed_contact_mm2:.0f} мм²) при висоті {size_z:.1f} мм — високий ризик відриву, рекомендується кайма (Brim).",
+                    f'"{obj_name}": small first-layer bed contact area ({bed_contact_mm2:.0f} mm²) at height {size_z:.1f} mm — detachment risk, Brim is recommended.',
+                ),
+            })
+        elif height_ratio >= 2.8 and size_z >= 40.0:
+            summary["warnings"].append({
+                "level": "warn",
+                "text": tr(
+                    l,
+                    f"«{obj_name}»: высокая и узкая деталь (отношение высоты к базе {height_ratio}:1) — рекомендуется кайма (Brim) и снижение ускорений.",
+                    f"«{obj_name}»: висока та вузька деталь (відношення висоти до бази {height_ratio}:1) — рекомендується кайма (Brim) та зниження прискорень.",
+                    f'"{obj_name}": tall and narrow part (height-to-base ratio {height_ratio}:1) — Brim and reduced accelerations recommended.',
+                ),
+            })
+        if overhang_60_mm2 > 25.0 or overhang_45_mm2 > 80.0:
+            summary["warnings"].append({
+                "level": "warn",
+                "text": tr(
+                    l,
+                    f"«{obj_name}»: обнаружены нависания >45° ({overhang_45_mm2:.0f} мм², {overhang_45_pct}% поверхности; критических >60°: {overhang_60_mm2:.0f} мм²) — проверьте включение поддержек или ориентацию.",
+                    f"«{obj_name}»: виявлено нависання >45° ({overhang_45_mm2:.0f} мм², {overhang_45_pct}% поверхні; критичних >60°: {overhang_60_mm2:.0f} мм²) — перевірте увімкнення підтримок або орієнтацію.",
+                    f'"{obj_name}": overhangs >45° detected ({overhang_45_mm2:.0f} mm², {overhang_45_pct}% surface; critical >60°: {overhang_60_mm2:.0f} mm²) — check supports or part orientation.',
+                ),
+            })
 
     return summary

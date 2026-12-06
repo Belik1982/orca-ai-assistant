@@ -1809,6 +1809,7 @@ class AssistantController:
         source: str = "chat",
         card_id: str = "",
         notify_host: bool = False,
+        force: bool = False,
     ) -> dict[str, Any]:
         lang = self.storage.get_lang()
         if not isinstance(changes, list) or not changes:
@@ -1863,7 +1864,12 @@ class AssistantController:
                 self._baseline_slice = copy.deepcopy(self._last_slice)
                 self._slice_delta = None
 
-        res = apply_settings_to_orcaslicer(changes, lang=lang)
+        res = apply_settings_to_orcaslicer(
+            changes,
+            lang=lang,
+            enforce_limits=(source in ("mcp", "chat", "ai")),
+            force=force,
+        )
         applied = res.get("applied") if isinstance(res.get("applied"), list) else []
         rollback_changes = res.get("rollback_changes") if isinstance(res.get("rollback_changes"), list) else []
 

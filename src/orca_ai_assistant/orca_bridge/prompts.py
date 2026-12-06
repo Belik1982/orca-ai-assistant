@@ -327,6 +327,12 @@ def build_context_markdown(
             for w in plate_d["warnings"]:
                 lines.append(f"  ! {w.get('text', '')}")
 
+        if plate_d.get("orientation_hints"):
+            lines.append(f"- {tr(l, 'Подсказки по ориентации', 'Підказки щодо орієнтації', 'Orientation hints')}:")
+            for oh in plate_d["orientation_hints"][:5]:
+                if isinstance(oh, dict) and oh.get("advice"):
+                    lines.append(f"  * {oh['advice']}")
+
     # 3. Deterministic Pre-Flight Summary
     if isinstance(preflight, dict) and preflight.get("checks"):
         issues = [c for c in preflight["checks"] if c.get("level") in ("danger", "warn")]
@@ -366,6 +372,18 @@ def build_context_markdown(
         if last_slice.get("m140_temps"):
             sl_parts.append("bed_cmds=" + "/".join(last_slice["m140_temps"]) + "°C")
         lines.append("  • " + " | ".join(sl_parts))
+        phys = last_slice.get("physics")
+        if isinstance(phys, dict):
+            p_parts = [
+                f"retracts={phys.get('total_retractions', 0)} (peak {phys.get('retraction_peak_per_10mm', 0)}/10mm)",
+            ]
+            if phys.get("outer_wall_speed_p90"):
+                p_parts.append(
+                    f"outer_wall={phys.get('outer_wall_speed_p10', 0)}–{phys.get('outer_wall_speed_p90', 0)}mm/s ({phys.get('outer_wall_speed_ratio', 0)}x)"
+                )
+            if phys.get("peak_mvs_p99_mm3_s"):
+                p_parts.append(f"p99_MVS={phys['peak_mvs_p99_mm3_s']}mm³/s")
+            lines.append("  • physics: " + " | ".join(p_parts))
 
     # 5. Slicer Settings (Compact vs Full)
     fv = presets_d.get("flat_values") or {}

@@ -497,7 +497,148 @@ def inspect_slicer_presets(lang: str = "ru", include_gcode: bool = True) -> dict
     return result
 
 
-def apply_settings_to_orcaslicer(changes: list[dict[str, Any]], lang: str = "ru") -> dict[str, Any]:
+PROTECTED_MACHINE_LIMIT_KEYS: frozenset[str] = frozenset({
+    "machine_max_speed_x",
+    "machine_max_speed_y",
+    "machine_max_speed_z",
+    "machine_max_speed_e",
+    "machine_max_acceleration_x",
+    "machine_max_acceleration_y",
+    "machine_max_acceleration_z",
+    "machine_max_acceleration_e",
+    "machine_max_acceleration_extruding",
+    "machine_max_acceleration_retracting",
+    "machine_max_acceleration_travel",
+    "machine_max_jerk_x",
+    "machine_max_jerk_y",
+    "machine_max_jerk_z",
+    "machine_max_jerk_e",
+})
+
+_SPEED_GUARD_KEYS: frozenset[str] = frozenset({
+    "outer_wall_speed",
+    "inner_wall_speed",
+    "sparse_infill_speed",
+    "internal_solid_infill_speed",
+    "top_surface_speed",
+    "travel_speed",
+    "support_speed",
+})
+
+_ACCEL_GUARD_KEYS: frozenset[str] = frozenset({
+    "default_acceleration",
+    "outer_wall_acceleration",
+    "initial_layer_acceleration",
+})
+
+_NOZZLE_TEMP_KEYS: frozenset[str] = frozenset({
+    "nozzle_temperature",
+    "nozzle_temperature_initial_layer",
+})
+
+_BED_TEMP_KEYS: frozenset[str] = frozenset({
+    "hot_plate_temp",
+    "hot_plate_temp_initial_layer",
+    "textured_plate_temp",
+    "textured_plate_temp_initial_layer",
+    "cool_plate_temp",
+    "cool_plate_temp_initial_layer",
+    "eng_plate_temp",
+    "eng_plate_temp_initial_layer",
+})
+
+
+def _parse_first_float(raw: Any) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (list, tuple)):
+        if not raw:
+            return None
+        raw = raw[0]
+    s = str(raw).strip()
+    if not s:
+        return None
+    if "," in s or ";" in s:
+        for part in s.replace(";", ",").split(","):
+            tok = part.strip().strip('"').strip("'")
+            if tok and tok.lower() != "nil":
+                s = tok
+                break
+        else:
+            return None
+    else:
+        s = s.strip('"').strip("'")
+    if s.endswith("%"):
+        s = s[:-1].strip()
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def read_machine_limits() -> dict[str, Any]:
+    """Read live printer hardware speed/acceleration limits and per-slot temp ranges."""
+    limits: dict[str, Any] = {
+        "max_speed_xy": None,
+        "max_accel_xy": None,
+        "slot_temp_ranges": {},
+    }
+    bundle = _get_preset_bundle()
+    if bundle is None:
+        return limits
+
+    try:
+        pr = bundle.current_printer_preset()
+    except Exception:
+        pr = None
+
+    def _read_printer_num(k: str) -> float | None:
+        raw = _safe_preset_config_value(pr, k)
+        if raw is None:
+            try:
+                raw = bundle.full_config_value(k)
+            except Exception:
+                raw = None
+        val = _parse_first_float(raw)
+        return val if (val is not None and val > 0.0) else None
+
+    sx = _read_printer_num("machine_max_speed_x")
+    sy = _read_printer_num("machine_max_speed_y")
+    speed_cands = [v for v in (sx, sy) if v is not None]
+    if speed_cands:
+        limits["max_speed_xy"] = min(speed_cands)
+
+    ax = _read_printer_num("machine_max_acceleration_x")
+    ay = _read_printer_num("machine_max_acceleration_y")
+    ae = _read_printer_num("machine_max_acceleration_extruding")
+    accel_cands = [v for v in (ax, ay, ae) if v is not None]
+    if accel_cands:
+        limits["max_accel_xy"] = min(accel_cands)
+
+    try:
+        fils = list(bundle.current_filament_presets() or [])
+        ranges: dict[int, tuple[float | None, float | None]] = {}
+        for idx, fp in enumerate(fils, start=1):
+            if fp is None:
+                continue
+            lo = _parse_first_float(_safe_preset_config_value(fp, "nozzle_temperature_range_low"))
+            hi = _parse_first_float(_safe_preset_config_value(fp, "nozzle_temperature_range_high"))
+            if lo is not None or hi is not None:
+                ranges[idx] = (lo, hi)
+        limits["slot_temp_ranges"] = ranges
+    except Exception:
+        pass
+
+    return limits
+
+
+def apply_settings_to_orcaslicer(
+    changes: list[dict[str, Any]],
+    lang: str = "ru",
+    *,
+    enforce_limits: bool = False,
+    force: bool = False,
+) -> dict[str, Any]:
     """
     Validate, normalize, capture rollback values, and commit setting changes
     to OrcaSlicer presets with automatic per-key fallback if batch commit fails.
@@ -517,6 +658,9 @@ def apply_settings_to_orcaslicer(changes: list[dict[str, Any]], lang: str = "ru"
             "warnings": [],
         }
 
+    # Snapshot machine limits BEFORE batch processing so in-batch writes cannot bypass them
+    limits = read_machine_limits() if enforce_limits else {}
+
     # Group normalized & pre-validated items by (category, slot)
     by_target: dict[tuple[str, int], list[dict[str, Any]]] = {}
 
@@ -525,6 +669,15 @@ def apply_settings_to_orcaslicer(changes: list[dict[str, Any]], lang: str = "ru"
             continue
         key = str(ch.get("key") or "").strip()
         if not key:
+            continue
+
+        if enforce_limits and key in PROTECTED_MACHINE_LIMIT_KEYS and not force:
+            errors.append(tr(
+                l,
+                f"{key}: изменение аппаратного лимита принтера заблокировано без force=true.",
+                f"{key}: зміна апаратного ліміту принтера заблокована без force=true.",
+                f"{key}: modifying printer hardware limit key is blocked without force=true.",
+            ))
             continue
 
         cat = normalize_setting_category(key, str(ch.get("category") or ""))
@@ -555,6 +708,52 @@ def apply_settings_to_orcaslicer(changes: list[dict[str, Any]], lang: str = "ru"
                 continue
             if note:
                 warnings.append(f"{key}: {note}")
+            if enforce_limits:
+                num_val = _parse_first_float(norm_val)
+                if num_val is not None:
+                    if not force:
+                        if key in _NOZZLE_TEMP_KEYS and (num_val > 350.0 or num_val < 0.0):
+                            errors.append(tr(
+                                l,
+                                f"{key}: экстремальная температура сопла ({num_val:g}°C, допустимо 0–350°C без force=true).",
+                                f"{key}: екстремальна температура сопла ({num_val:g}°C, допустимо 0–350°C без force=true).",
+                                f"{key}: extreme nozzle temperature ({num_val:g}°C, safe limit 0–350°C without force=true).",
+                            ))
+                            continue
+                        if key in _BED_TEMP_KEYS and (num_val > 130.0 or num_val < 0.0):
+                            errors.append(tr(
+                                l,
+                                f"{key}: экстремальная температура стола ({num_val:g}°C, допустимо 0–130°C без force=true).",
+                                f"{key}: екстремальна температура столу ({num_val:g}°C, допустимо 0–130°C без force=true).",
+                                f"{key}: extreme bed temperature ({num_val:g}°C, safe limit 0–130°C without force=true).",
+                            ))
+                            continue
+                    max_sp = limits.get("max_speed_xy")
+                    if key in _SPEED_GUARD_KEYS and max_sp is not None and num_val > max_sp:
+                        warnings.append(tr(
+                            l,
+                            f"{key}: {num_val:g} мм/с превышает лимит профиля принтера ({max_sp:g} мм/с).",
+                            f"{key}: {num_val:g} мм/с перевищує ліміт профілю принтера ({max_sp:g} мм/с).",
+                            f"{key}: {num_val:g} mm/s exceeds printer profile XY limit ({max_sp:g} mm/s).",
+                        ))
+                    max_ac = limits.get("max_accel_xy")
+                    if key in _ACCEL_GUARD_KEYS and max_ac is not None and num_val > max_ac:
+                        warnings.append(tr(
+                            l,
+                            f"{key}: {num_val:g} мм/с² превышает лимит ускорения принтера ({max_ac:g} мм/с²).",
+                            f"{key}: {num_val:g} мм/с² перевищує ліміт прискорення принтера ({max_ac:g} мм/с²).",
+                            f"{key}: {num_val:g} mm/s² exceeds printer profile acceleration limit ({max_ac:g} mm/s²).",
+                        ))
+                    if key in _NOZZLE_TEMP_KEYS:
+                        rng_map = limits.get("slot_temp_ranges") or {}
+                        t_lo, t_hi = rng_map.get(slot_num, (None, None))
+                        if (t_lo is not None and num_val < t_lo) or (t_hi is not None and num_val > t_hi):
+                            warnings.append(tr(
+                                l,
+                                f"{key} (Slot {slot_num}): {num_val:g}°C вне рекомендованного диапазона филамента ({t_lo or '?'}–{t_hi or '?'}°C).",
+                                f"{key} (Slot {slot_num}): {num_val:g}°C поза рекомендованим діапазоном філаменту ({t_lo or '?'}–{t_hi or '?'}°C).",
+                                f"{key} (Slot {slot_num}): {num_val:g}°C is outside filament recommended range ({t_lo or '?'}–{t_hi or '?'}°C).",
+                            ))
             wire_val = norm_val
             display_val = norm_val
 

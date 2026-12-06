@@ -2029,6 +2029,366 @@ console.log("MARKDOWN_JS_OK");
             self.assertIsNone(ctrl._baseline_slice)
             self.assertIsNone(ctrl._slice_delta)
 
+    @unittest.skipUnless(HAS_NUMPY, "numpy not available")
+    def test_hybrid_orthographic_renderer_and_mcp_image_content(self) -> None:
+        import base64
+        import struct
+        import zlib
+        from orca_ai_assistant.mcp.server import OrcaMCPServer
+        from orca_ai_assistant.orca_bridge.mesh_renderer import render_meshes_orthographic_png
+
+        np = geometry_mod.np
+        verts = np.array(
+            [
+                [0, 0, 0], [20, 0, 0], [20, 20, 0], [0, 20, 0],
+                [0, 0, 20], [20, 0, 20], [20, 20, 20], [0, 20, 20],
+            ],
+            dtype=np.float64,
+        )
+        tris = np.array(
+            [
+                [0, 2, 1], [0, 3, 2],
+                [4, 5, 6], [4, 6, 7],
+                [0, 1, 5], [0, 5, 4],
+                [2, 3, 7], [2, 7, 6],
+                [0, 4, 7], [0, 7, 3],
+                [1, 2, 6], [1, 6, 5],
+            ],
+            dtype=np.int32,
+        )
+        res = render_meshes_orthographic_png(
+            [[{"vertices": verts, "triangles": tris, "matrix": np.eye(4)}]],
+            views=("top", "front", "bottom"),
+            panel_size=240,
+        )
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["width"], 240 * 3 + 4)
+        self.assertEqual(res["height"], 240)
+        png_raw = base64.b64decode(res["png_b64"])
+        self.assertTrue(png_raw.startswith(b"\x89PNG\r\n\x1a\n"))
+        w, h = struct.unpack("!II", png_raw[16:24])
+        self.assertEqual((w, h), (724, 240))
+
+        # Decode IDAT scanlines to verify low-poly box interior pixels are filled (not 12 dots!)
+        idat_pos = png_raw.index(b"IDAT")
+        idat_len = struct.unpack("!I", png_raw[idat_pos - 4 : idat_pos])[0]
+        raw_img = zlib.decompress(png_raw[idat_pos + 4 : idat_pos + 4 + idat_len])
+        stride = 1 + w * 3
+        arr = np.frombuffer(raw_img, dtype=np.uint8).reshape(h, stride)[:, 1:].reshape(h, w, 3)
+
+        top_panel = arr[:, :240]
+        bottom_panel = arr[:, 484:724]
+        green_px = int(np.sum((top_panel[:, :, 0] == 16) & (top_panel[:, :, 1] == 185) & (top_panel[:, :, 2] == 129)))
+        cyan_px = int(np.sum((bottom_panel[:, :, 0] == 14) & (bottom_panel[:, :, 1] == 165) & (bottom_panel[:, :, 2] == 233)))
+        self.assertGreater(green_px, 10000)
+        self.assertGreater(cyan_px, 10000)
+
+        # Verify MCP render_plate_preview returns ImageContent without leaking png_b64 into structuredContent
+        env = FakeOrcaEnvironment()
+        vol_mock = types.SimpleNamespace(
+            is_modifier=lambda: False,
+            is_negative_volume=lambda: False,
+            is_support_enforcer=lambda: False,
+            is_support_blocker=lambda: False,
+            is_model_part=lambda: True,
+            extruder_id=lambda: 1,
+            mesh_errors_count=lambda: 0,
+            is_fdm_support_painted=lambda: False,
+            is_seam_painted=lambda: False,
+            matrix=lambda: np.eye(4),
+            mesh=lambda: types.SimpleNamespace(
+                volume=lambda: 8000.0,
+                triangle_count=lambda: 12,
+                is_manifold=lambda: True,
+                vertices=lambda: verts,
+                triangles=lambda: tris,
+            ),
+        )
+        bb_mock = types.SimpleNamespace(
+            min=types.SimpleNamespace(x=0.0, y=0.0, z=0.0),
+            max=types.SimpleNamespace(x=20.0, y=20.0, z=20.0),
+            size=lambda: types.SimpleNamespace(x=20.0, y=20.0, z=20.0),
+        )
+        inst_mock = types.SimpleNamespace(bounding_box=lambda: bb_mock, matrix=lambda: np.eye(4), is_printable=lambda: True)
+        obj_mock = types.SimpleNamespace(name="TestBox.stl", instances=lambda: [inst_mock], volumes=lambda: [vol_mock], raw_mesh_bounding_box=lambda: bb_mock)
+        env.orca.host.model = lambda: types.SimpleNamespace(
+            current_plate_index=lambda: 0,
+            material_count=lambda: 1,
+            is_mm_painted=lambda: False,
+            is_fuzzy_skin_painted=lambda: False,
+            objects=lambda: [obj_mock],
+        )
+        with (
+            mock.patch("orca_ai_assistant.orca_bridge.presets.orca", env.orca),
+            mock.patch("orca_ai_assistant.orca_bridge.geometry.orca", env.orca),
+            mock.patch("orca_ai_assistant.controller.controller.orca", env.orca),
+            tempfile.TemporaryDirectory() as td,
+        ):
+            ctrl = AssistantController(storage=StorageManager(td))
+            srv = OrcaMCPServer(ctrl, host="127.0.0.1", port=0)
+            rpc_res = srv.handle_jsonrpc({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {"name": "render_plate_preview", "arguments": {"views": ["top", "bottom"], "panel_size": 160}},
+            })
+            assert rpc_res is not None
+            tool_out = rpc_res["result"]
+            self.assertFalse(tool_out["isError"])
+            self.assertEqual(len(tool_out["content"]), 2)
+            self.assertEqual(tool_out["content"][1]["type"], "image")
+            self.assertEqual(tool_out["content"][1]["mimeType"], "image/png")
+            self.assertNotIn("png_b64", tool_out["structuredContent"])
+            self.assertNotIn("_mcp_extra_content", tool_out["structuredContent"])
+            self.assertNotIn("png_b64", tool_out["content"][0]["text"])
+
+    @unittest.skipUnless(HAS_NUMPY, "numpy not available")
+    def test_orientation_detector_tilted_and_orthogonal_without_organic_false_positives(self) -> None:
+        import math
+        np = geometry_mod.np
+
+        def _box_mesh(x0: float, y0: float, z0: float, x1: float, y1: float, z1: float) -> tuple[Any, Any]:
+            v = np.array([
+                [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
+                [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1],
+            ], dtype=np.float64)
+            t = np.array([
+                [0, 2, 1], [0, 3, 2],
+                [4, 5, 6], [4, 6, 7],
+                [0, 1, 5], [0, 5, 4],
+                [2, 3, 7], [2, 7, 6],
+                [0, 4, 7], [0, 7, 3],
+                [1, 2, 6], [1, 6, 5],
+            ], dtype=np.int32)
+            return v, t
+
+        # A) Flat 30x30x10 slab tilted 35 deg around X -> tilted_planar_face
+        sv, st = _box_mesh(-15, -15, 0, 15, 15, 10)
+        ang = math.radians(35.0)
+        rot_x = np.array([
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, math.cos(ang), -math.sin(ang), 0.0],
+            [0.0, math.sin(ang), math.cos(ang), 10.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ], dtype=np.float64)
+        tilted_items = [{"vertices": sv, "triangles": st, "matrix": rot_x, "raw_volume_mm3": None}]
+        geo_t = geometry_mod.analyze_object_meshes_numpy(tilted_items)
+        assert geo_t is not None
+        hint_t = geometry_mod.detect_orientation_issues(
+            tilted_items, geo_t["bed_contact_mm2"], geo_t["overhang_60_mm2"], geo_t["total_surface_mm2"],
+            obj_name="TiltedSlab.stl", lang="en",
+        )
+        self.assertIsNotNone(hint_t)
+        assert hint_t is not None
+        self.assertEqual(hint_t["kind"], "tilted_planar_face")
+        self.assertGreaterEqual(hint_t["tilt_deg"], 30.0)
+        self.assertLessEqual(hint_t["tilt_deg"], 40.0)
+
+        # B) Sideways T-bracket: narrow 4x40 stem on bed + huge 40x40x4 overhanging flange at Z=20..24
+        stem_v, stem_t = _box_mesh(0, 0, 0, 4, 40, 24)
+        flange_v, flange_t = _box_mesh(4, 0, 20, 44, 40, 24)
+        bracket_items = [
+            {"vertices": stem_v, "triangles": stem_t, "matrix": np.eye(4), "raw_volume_mm3": None},
+            {"vertices": flange_v, "triangles": flange_t, "matrix": np.eye(4), "raw_volume_mm3": None},
+        ]
+        geo_b = geometry_mod.analyze_object_meshes_numpy(bracket_items)
+        assert geo_b is not None
+        hint_b = geometry_mod.detect_orientation_issues(
+            bracket_items, geo_b["bed_contact_mm2"], geo_b["overhang_60_mm2"], geo_b["total_surface_mm2"],
+            obj_name="Bracket.stl", support_painted=True, lang="en",
+        )
+        self.assertIsNotNone(hint_b)
+        assert hint_b is not None
+        self.assertEqual(hint_b["kind"], "better_orthogonal_orientation")
+        self.assertTrue(hint_b["painted_warning"])
+        self.assertLess(hint_b["projected_overhang_60_mm2"], hint_b["current_overhang_60_mm2"] / 3.0)
+
+        # C) Pure organic UV sphere (no large planar faces) -> NO false positive
+        lats, lons = 18, 28
+        sph_verts = []
+        sph_tris = []
+        for i in range(lats + 1):
+            theta = math.pi * i / lats
+            for j in range(lons):
+                phi = 2.0 * math.pi * j / lons
+                sph_verts.append([
+                    20.0 * math.sin(theta) * math.cos(phi),
+                    20.0 * math.sin(theta) * math.sin(phi),
+                    20.0 * math.cos(theta) + 20.0,
+                ])
+        for i in range(lats):
+            for j in range(lons):
+                jn = (j + 1) % lons
+                a = i * lons + j
+                b = i * lons + jn
+                c = (i + 1) * lons + j
+                d = (i + 1) * lons + jn
+                if i != 0:
+                    sph_tris.append([a, c, b])
+                if i != lats - 1:
+                    sph_tris.append([b, c, d])
+        sph_items = [{"vertices": np.array(sph_verts), "triangles": np.array(sph_tris), "matrix": np.eye(4), "raw_volume_mm3": None}]
+        geo_s = geometry_mod.analyze_object_meshes_numpy(sph_items)
+        assert geo_s is not None
+        hint_s = geometry_mod.detect_orientation_issues(
+            sph_items, geo_s["bed_contact_mm2"], geo_s["overhang_60_mm2"], geo_s["total_surface_mm2"],
+            obj_name="OrganicHead.stl", lang="en",
+        )
+        self.assertIsNone(hint_s)
+
+    def test_gcode_physics_audit_orca25_bambu_and_multiplate_3mf(self) -> None:
+        lines = [
+            "; generated by OrcaSlicer 2.5.3",
+            "; total layer number: 5",
+            "; max_z_height: 1.00",
+            "; estimated printing time (normal mode) = 0h 12m 0s",
+            "; filament used [g] = 15.0",
+            "M83",
+            "T1000",  # Bambu special tool code -> must be ignored as filament change
+            "; CHANGE_LAYER",
+            "G1 Z0.2 F1200",
+            ";LAYER_CHANGE",
+            "G1 Z0.4 F1200",
+            "; CHANGE_LAYER",
+            "; LAYER_HEIGHT: 0.2",
+            "; LINE_WIDTH: 0.42",
+            "G1 Z0.6 F1200",
+            "; FEATURE: Outer wall",
+            "G1 X10 Y10 E1.0 F3000",   # 50 mm/s
+            "G1 X30 Y10 E1.0 F3000",   # 50 mm/s (seg_len=20 >= 5)
+            "; FEATURE: Overhang wall",
+            "G1 X30 Y30 E1.0 F600",    # 10 mm/s -> excluded from outer wall variance!
+            "; CHANGE_LAYER",
+            "G1 Z0.8 F1200",
+            "; FEATURE: Outer wall",
+            "G1 X10 Y30 E1.0 F9000",   # 150 mm/s (3x variance!)
+            "G1 X10 Y10 E1.0 F9000",   # 150 mm/s
+            "G2 X20 Y40 I5 J5 E0.8 F9000",  # Arc G2 -> excluded from linear MVS flow calc
+            "; CHANGE_LAYER",
+            "G1 Z1.0 F1200",
+            "; FEATURE: Inner wall",
+        ]
+        # Inject 26 grouped retractions within ~5 mm of positive E (wipe-retract sequence = 1 retract)
+        for i in range(26):
+            x_base = 10.0 + (i % 5) * 2.0
+            lines.append(f"G1 X{x_base:.1f} Y10 E-0.4 F2400")
+            lines.append(f"G1 X{x_base + 0.5:.1f} Y10 E-0.4 F2400")  # second step of same retract
+            lines.append(f"G1 X{x_base + 1.0:.1f} Y10 E0.15 F1800")   # 26 * 0.15 = 3.9 mm < 10 mm window
+        lines.extend([
+            "G10",  # firmware retraction
+            "G11",
+            ";======== P2S end gcode ==========",
+            "G1 Z120.0 F3000",
+            "; CONFIG_BLOCK_START",
+            "; use_volumetric_e = 0",
+            "; filament_diameter = 1.75",
+        ])
+        s = summarize_gcode_text("\n".join(lines), "orca25_bambu.gcode")
+        self.assertTrue(s["ok"])
+        self.assertEqual(s["max_z"], 1.0)
+        self.assertEqual(s["filament_changes"], 0)
+        phys = s["physics"]
+        self.assertGreaterEqual(phys["retraction_peak_per_10mm"], 25)
+        self.assertGreaterEqual(phys["outer_wall_speed_ratio"], 2.2)
+        self.assertAlmostEqual(phys["peak_mvs_p99_mm3_s"], 0.42 * 0.2 * 150.0, places=1)
+
+        # Pre-Flight triggers outer_wall_speed_variance ONLY when Silk PLA is active
+        silk_presets = {
+            "flat_values": {"brim_type": "outer_only", "sparse_infill_pattern": "gyroid", "enable_support": "1", "curr_bed_type": "Textured PEI Plate", "nozzle_diameter": "0.4", "layer_height": "0.2", "wall_generator": "arachne", "wall_loops": "3", "top_shell_layers": "4"},
+            "filament_slots": [{"slot": 5, "name": "SUNLU PLA SILK", "type": "PLA", "nozzle_temp": "230", "bed_temp": "60", "max_volumetric_speed": "12", "fan_max": "100", "close_fan_first_layers": "1"}],
+            "custom_gcode": {},
+        }
+        plain_presets = {
+            **silk_presets,
+            "filament_slots": [{"slot": 1, "name": "SUNLU PLA BASIC", "type": "PLA", "nozzle_temp": "220", "bed_temp": "60", "max_volumetric_speed": "20", "fan_max": "100", "close_fan_first_layers": "1"}],
+        }
+        plate_s = {"has_model": True, "total_overhang_45_mm2": 0.0, "total_overhang_60_mm2": 0.0, "objects": [{"name": "Part", "is_manifold": True, "mesh_errors": 0, "bed_contact_mm2": 500.0, "size_z": 20.0, "height_to_base_ratio": 1.0, "extruder_ids": [5]}]}
+        pf_silk = run_preflight_checks(plate_s, silk_presets, last_slice=s, lang="en")
+        pf_silk_ids = {c["id"] for c in pf_silk["checks"]}
+        self.assertIn("high_retraction_density", pf_silk_ids)
+        self.assertIn("outer_wall_speed_variance", pf_silk_ids)
+
+        plate_p = {"has_model": True, "total_overhang_45_mm2": 0.0, "total_overhang_60_mm2": 0.0, "objects": [{"name": "Part", "is_manifold": True, "mesh_errors": 0, "bed_contact_mm2": 500.0, "size_z": 20.0, "height_to_base_ratio": 1.0, "extruder_ids": [1]}]}
+        pf_plain = run_preflight_checks(plate_p, plain_presets, last_slice=s, lang="en")
+        self.assertNotIn("outer_wall_speed_variance", {c["id"] for c in pf_plain["checks"]})
+
+        # Multi-plate .gcode.3mf boundary resets in_end_gcode
+        with tempfile.TemporaryDirectory() as td:
+            tmf = Path(td) / "multi.gcode.3mf"
+            with zipfile.ZipFile(tmf, "w") as zf:
+                zf.writestr("Metadata/plate_1.gcode", "G1 Z10.0 F1200\n; machine_end_gcode\nG1 Z150.0 F3000\n")
+                zf.writestr("Metadata/plate_2.gcode", "G1 Z22.5 F1200\n; machine_end_gcode\nG1 Z160.0 F3000\n")
+            sm = summarize_gcode_file(tmf)
+            self.assertEqual(sm["max_z"], 22.5)
+
+    def test_hardware_limits_guard_reject_warn_force_and_undo_bypass(self) -> None:
+        env = FakeOrcaEnvironment()
+        env.printer_values.update({
+            "machine_max_speed_x": "250,150",
+            "machine_max_speed_y": "250,150",
+            "machine_max_acceleration_x": "5000,3000",
+            "machine_max_acceleration_y": "5000,3000",
+        })
+        env.filament_slots[1].update({
+            "nozzle_temperature_range_low": "190",
+            "nozzle_temperature_range_high": "230",
+        })
+        with (
+            mock.patch("orca_ai_assistant.orca_bridge.presets.orca", env.orca),
+            mock.patch("orca_ai_assistant.orca_bridge.geometry.orca", env.orca),
+            mock.patch("orca_ai_assistant.controller.controller.orca", env.orca),
+            tempfile.TemporaryDirectory() as td,
+        ):
+            ctrl = AssistantController(storage=StorageManager(td))
+
+            # 1) Protected key blocked + speed exceeding 250 mm/s applied WITHOUT silent clamping + warning
+            res1 = ctrl.apply_changes_sync(
+                [
+                    {"key": "machine_max_speed_x", "value": "999", "category": "printer"},
+                    {"key": "outer_wall_speed", "value": "400", "category": "process"},
+                ],
+                source="mcp",
+            )
+            self.assertEqual(env.printer_values["machine_max_speed_x"], "250,150")
+            self.assertTrue(any("machine_max_speed_x" in e for e in res1["errors"]))
+            self.assertEqual(env.process_values["outer_wall_speed"], "400")
+            self.assertTrue(any("250" in w for w in res1["warnings"]))
+
+            # 2) Extreme nozzle/bed temperatures rejected without force=True
+            res2 = ctrl.apply_changes_sync(
+                [
+                    {"key": "nozzle_temperature", "value": "400", "category": "filament", "slot": 1},
+                    {"key": "textured_plate_temp", "value": "150", "category": "filament", "slot": 1},
+                ],
+                source="mcp",
+            )
+            self.assertFalse(res2["ok"])
+            self.assertEqual(len(res2["errors"]), 2)
+            self.assertEqual(env.filament_slots[1]["nozzle_temperature"], "215")
+
+            # 3) force=True permits protected key override
+            res3 = ctrl.apply_changes_sync(
+                [{"key": "machine_max_speed_x", "value": "350", "category": "printer"}],
+                source="mcp",
+                force=True,
+            )
+            self.assertTrue(res3["ok"])
+            self.assertEqual(env.printer_values["machine_max_speed_x"], "350")
+
+            # 4) Undo bypasses hardware limit guards cleanly
+            undo_res = ctrl.undo_apply_sync(res3["record_id"])
+            self.assertTrue(undo_res["ok"])
+            self.assertEqual(env.printer_values["machine_max_speed_x"], "250,150")
+
+            # 5) Snapshot save/restore bypasses hardware limit guards cleanly
+            env.process_values["outer_wall_speed"] = "420"
+            snaps = ctrl.save_snapshot_sync("HighSpeedSnap")
+            snap_id = snaps[0]["id"]
+            env.process_values["outer_wall_speed"] = "120"
+            rest = ctrl.restore_snapshot_sync(snap_id)
+            self.assertTrue(rest["ok"])
+            self.assertEqual(env.process_values["outer_wall_speed"], "420")
+
 
 # ============================================================================
 # 6B. Built-in Local MCP Server (Streamable HTTP JSON-RPC 2.0)
@@ -2175,7 +2535,8 @@ class TestBuiltInMCPServer(unittest.TestCase):
                 )
                 self.assertEqual(st, 200)
                 tools = {t["name"] for t in json.loads(body)["result"]["tools"]}
-                self.assertEqual(len(tools), 11)
+                self.assertEqual(len(tools), 12)
+                self.assertIn("render_plate_preview", tools)
                 self.assertIn("apply_settings", tools)
                 self.assertIn("set_custom_gcode", tools)
                 self.assertIn("undo_last_apply", tools)

@@ -2,10 +2,15 @@ from __future__ import annotations
 
 import collections
 import io
+import math
+import random
 import re
+import time
 import zipfile
 from pathlib import Path
 from typing import Any, Iterable
+
+_PLATE_BOUNDARY_SENTINEL = "__ORCA_PLATE_BOUNDARY__"
 
 _RE_DURATION_PART = re.compile(r"(\d+)\s*([dhms])", re.IGNORECASE)
 _RE_NOZZLE_TEMP = re.compile(r"\bS(\d+(?:\.\d+)?)\b", re.IGNORECASE)
@@ -42,6 +47,40 @@ _RE_END_GCODE_MARKER = re.compile(
 )
 _RE_FILAMENT_CHANGES_COMMENT = re.compile(r";\s*total filament change\s*[:=]\s*(\d+)", re.IGNORECASE)
 _RE_TOOL_CMD = re.compile(r"^T(\d+)\b")
+
+
+def _percentile(sorted_vals: list[float], pct: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return float(sorted_vals[0])
+    pos = max(0.0, min(1.0, pct / 100.0)) * (len(sorted_vals) - 1)
+    lo = int(math.floor(pos))
+    hi = min(len(sorted_vals) - 1, lo + 1)
+    frac = pos - lo
+    return float(sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac)
+
+
+def _compute_peak_retracts_per_10mm(
+    events_e: list[float],
+    use_volumetric_e: bool,
+    filament_diameter: float,
+) -> int:
+    if not events_e:
+        return 0
+    diam = filament_diameter if filament_diameter > 0.5 else 1.75
+    area_mm2 = math.pi * (diam * 0.5) ** 2
+    window_span = (10.0 * area_mm2) if use_volumetric_e else 10.0
+    peak = 0
+    left = 0
+    n = len(events_e)
+    for right in range(n):
+        while left < right and (events_e[right] - events_e[left]) > window_span:
+            left += 1
+        cnt = right - left + 1
+        if cnt > peak:
+            peak = cnt
+    return peak
 
 
 def parse_duration_to_seconds(text: str) -> int:
@@ -126,7 +165,55 @@ def _summarize_gcode_lines(
     last_tool: str | None = None
     counted_bytes = 0
 
+    # Per-plate physics state (reset across multi-plate .gcode.3mf boundaries)
+    cur_x = 0.0
+    cur_y = 0.0
+    cur_e = 0.0
+    cur_f_mm_s = 60.0
+    rel_e = True
+    cur_feature = ""
+    cur_line_width = 0.0
+    cur_layer_height = 0.0
+    plate_layer_count = 0
+    in_retract_seq = False
+    cum_pos_e = 0.0
+    use_volumetric_e = False
+    filament_diameter = 1.75
+    plate_retract_events: list[float] = []
+    completed_plate_retracts: list[tuple[list[float], bool, float]] = []
+
+    total_retractions = 0
+    rng = random.Random(42)
+    outer_wall_speeds: list[float] = []
+    outer_wall_seen = 0
+    flow_samples: list[float] = []
+    flow_seen = 0
+
     for idx, raw_line in enumerate(lines):
+        if (idx & 0xFFFF) == 0 and idx > 0:
+            time.sleep(0)
+
+        if raw_line == _PLATE_BOUNDARY_SENTINEL:
+            if plate_retract_events:
+                completed_plate_retracts.append((plate_retract_events, use_volumetric_e, filament_diameter))
+            cur_x = 0.0
+            cur_y = 0.0
+            cur_e = 0.0
+            cur_f_mm_s = 60.0
+            rel_e = True
+            in_end_gcode = False
+            cur_feature = ""
+            cur_line_width = 0.0
+            cur_layer_height = 0.0
+            plate_layer_count = 0
+            in_retract_seq = False
+            cum_pos_e = 0.0
+            use_volumetric_e = False
+            filament_diameter = 1.75
+            plate_retract_events = []
+            last_tool = None
+            continue
+
         if size_bytes is None:
             counted_bytes += len(raw_line.encode("utf-8", errors="ignore"))
         s = raw_line.strip()
@@ -139,8 +226,53 @@ def _summarize_gcode_lines(
             if len(s) > 2:
                 tail_lines.append(s)
 
-            if s.startswith("; CHANGE_LAYER") or s.startswith(";LAYER:"):
+            cs = s[1:].lstrip()
+            csl = cs.lower()
+
+            if csl.startswith(("change_layer", "layer_change", "layer:")):
                 layer_count += 1
+                plate_layer_count += 1
+                cur_feature = ""
+                continue
+
+            if csl.startswith("feature:"):
+                cur_feature = csl[8:].strip()
+                continue
+            if csl.startswith("type:"):
+                cur_feature = csl[5:].strip()
+                continue
+            if csl.startswith("line_width:"):
+                try:
+                    cur_line_width = float(cs[11:].strip().split()[0])
+                except (ValueError, IndexError):
+                    pass
+                continue
+            if csl.startswith("width:"):
+                try:
+                    cur_line_width = float(cs[6:].strip().split()[0])
+                except (ValueError, IndexError):
+                    pass
+                continue
+            if csl.startswith("layer_height:"):
+                try:
+                    cur_layer_height = float(cs[13:].strip().split()[0])
+                except (ValueError, IndexError):
+                    pass
+                continue
+            if csl.startswith("height:"):
+                try:
+                    cur_layer_height = float(cs[7:].strip().split()[0])
+                except (ValueError, IndexError):
+                    pass
+                continue
+            if csl.startswith("use_volumetric_e") and "=" in cs:
+                rhs = cs.split("=", 1)[1].strip().lower()
+                use_volumetric_e = rhs in ("1", "true", "yes")
+                continue
+            if csl.startswith("filament_diameter") and "=" in cs:
+                vals = _extract_floats(cs.split("=", 1)[1])
+                if vals and vals[0] > 0.5:
+                    filament_diameter = vals[0]
                 continue
 
             if _RE_END_GCODE_MARKER.search(s):
@@ -177,7 +309,7 @@ def _summarize_gcode_lines(
                     est_time_silent_str = cand
                 continue
 
-            if "total estimated time" in s.lower():
+            if "total estimated time" in csl:
                 m_te = _RE_TOTAL_EST_TIME.search(s)
                 if m_te:
                     cand = m_te.group(1).strip()
@@ -203,8 +335,7 @@ def _summarize_gcode_lines(
             if m_fg:
                 vals = _extract_floats(m_fg.group(1))
                 if vals:
-                    low = s.lower()
-                    if len(vals) > 1 or ("filament used [g]" in low and "total" not in low):
+                    if len(vals) > 1 or ("filament used [g]" in csl and "total" not in csl):
                         filament_per_slot = [round(v, 2) for v in vals]
                         if total_filament_g <= 0:
                             total_filament_g = round(sum(vals), 2)
@@ -223,40 +354,169 @@ def _summarize_gcode_lines(
             continue
 
         # Non-comment G-code commands
-        if s.startswith(("M104 ", "M109 ")):
-            m = _RE_NOZZLE_TEMP.search(s)
+        code = s.split(";", 1)[0].strip() if ";" in s else s
+        if not code:
+            continue
+
+        c0_cmd = code[0]
+        if c0_cmd == "G" and len(code) >= 2 and code[1] in ("0", "1", "2", "3") and (len(code) == 2 or code[2] == " "):
+            parts = code.split()
+            cmd = parts[0]
+            nx, ny = cur_x, cur_y
+            has_xy = False
+            has_e = False
+            e_val = 0.0
+            for tok in parts[1:]:
+                if len(tok) < 2:
+                    continue
+                tc = tok[0]
+                if tc == "X":
+                    try:
+                        nx = float(tok[1:])
+                        has_xy = True
+                    except ValueError:
+                        pass
+                elif tc == "Y":
+                    try:
+                        ny = float(tok[1:])
+                        has_xy = True
+                    except ValueError:
+                        pass
+                elif tc == "Z":
+                    if not in_end_gcode:
+                        try:
+                            zv = float(tok[1:])
+                            if 0.0 <= zv <= 2000.0:
+                                move_max_z = max(move_max_z, zv)
+                        except ValueError:
+                            pass
+                elif tc == "E":
+                    try:
+                        e_val = float(tok[1:])
+                        has_e = True
+                    except ValueError:
+                        pass
+                elif tc == "F":
+                    try:
+                        fv = float(tok[1:])
+                        if fv > 0.0:
+                            cur_f_mm_s = fv / 60.0
+                    except ValueError:
+                        pass
+                elif tc == "G" and cmd == "G1" and tok == "G92":
+                    pass
+
+            if not in_end_gcode:
+                de = 0.0
+                if has_e:
+                    de = e_val if rel_e else (e_val - cur_e)
+                    cur_e = (cur_e + de) if rel_e else e_val
+
+                    if de < -0.05:
+                        if not in_retract_seq:
+                            total_retractions += 1
+                            plate_retract_events.append(cum_pos_e)
+                            in_retract_seq = True
+                    elif de > 0.01:
+                        in_retract_seq = False
+                        cum_pos_e += de
+
+                if cmd == "G1" and has_xy and de > 0.001:
+                    seg_len = math.hypot(nx - cur_x, ny - cur_y)
+                    if cur_feature == "outer wall" and plate_layer_count > 2 and cur_f_mm_s > 0.0:
+                        outer_wall_seen += 1
+                        if len(outer_wall_speeds) < 4000:
+                            outer_wall_speeds.append(cur_f_mm_s)
+                        else:
+                            pos = rng.randint(0, outer_wall_seen - 1)
+                            if pos < 4000:
+                                outer_wall_speeds[pos] = cur_f_mm_s
+
+                    if seg_len >= 5.0 and cur_line_width > 0.0 and cur_layer_height > 0.0 and cur_f_mm_s > 0.0:
+                        flow = cur_line_width * cur_layer_height * cur_f_mm_s
+                        flow_seen += 1
+                        if len(flow_samples) < 4000:
+                            flow_samples.append(flow)
+                        else:
+                            pos = rng.randint(0, flow_seen - 1)
+                            if pos < 4000:
+                                flow_samples[pos] = flow
+
+            if has_xy:
+                cur_x, cur_y = nx, ny
+            continue
+
+        if code.startswith("G10"):
+            if not in_end_gcode and not in_retract_seq:
+                total_retractions += 1
+                plate_retract_events.append(cum_pos_e)
+                in_retract_seq = True
+            continue
+        if code.startswith("G11"):
+            in_retract_seq = False
+            continue
+        if code.startswith("M83"):
+            rel_e = True
+            continue
+        if code.startswith("M82"):
+            rel_e = False
+            continue
+        if code.startswith("G92"):
+            for tok in code.split()[1:]:
+                if tok.startswith("E"):
+                    try:
+                        cur_e = float(tok[1:])
+                    except ValueError:
+                        pass
+            continue
+
+        if code.startswith(("M104 ", "M109 ")):
+            m = _RE_NOZZLE_TEMP.search(code)
             if m:
                 try:
                     if float(m.group(1)) > 50.0:
                         m104_set.add(m.group(1))
                 except ValueError:
                     pass
-        elif s.startswith(("M140 ", "M190 ")):
-            m = _RE_NOZZLE_TEMP.search(s)
+        elif code.startswith(("M140 ", "M190 ")):
+            m = _RE_NOZZLE_TEMP.search(code)
             if m:
                 try:
                     if float(m.group(1)) > 20.0:
                         m140_set.add(m.group(1))
                 except ValueError:
                     pass
-        elif s.startswith(("M600", "M25", "PAUSE")):
+        elif code.startswith(("M600", "M25", "PAUSE")):
             has_pause = True
-        elif not in_end_gcode and s.startswith(("G0 ", "G1 ")) and "Z" in s:
-            m_zm = _RE_Z_MOVE.search(s)
-            if m_zm:
-                try:
-                    zv = float(m_zm.group(1))
-                    if 0.0 <= zv <= 2000.0:
-                        move_max_z = max(move_max_z, zv)
-                except ValueError:
-                    pass
         else:
-            m_t = _RE_TOOL_CMD.match(s)
+            m_t = _RE_TOOL_CMD.match(code)
             if m_t:
-                t_id = m_t.group(1)
-                if last_tool is not None and t_id != last_tool:
-                    tool_changes += 1
-                last_tool = t_id
+                t_num = int(m_t.group(1))
+                # Ignore Bambu special tool codes like T255 / T1000
+                if 0 <= t_num <= 31:
+                    t_id = str(t_num)
+                    if last_tool is not None and t_id != last_tool:
+                        tool_changes += 1
+                    last_tool = t_id
+
+    if plate_retract_events:
+        completed_plate_retracts.append((plate_retract_events, use_volumetric_e, filament_diameter))
+
+    retraction_peak_per_10mm = 0
+    for ev_list, vol_e, f_diam in completed_plate_retracts:
+        peak = _compute_peak_retracts_per_10mm(ev_list, vol_e, f_diam)
+        if peak > retraction_peak_per_10mm:
+            retraction_peak_per_10mm = peak
+
+    outer_wall_speeds_sorted = sorted(outer_wall_speeds)
+    ow_min = round(outer_wall_speeds_sorted[0], 1) if outer_wall_speeds_sorted else 0.0
+    ow_max = round(outer_wall_speeds_sorted[-1], 1) if outer_wall_speeds_sorted else 0.0
+    ow_p10 = round(_percentile(outer_wall_speeds_sorted, 10.0), 1)
+    ow_p90 = round(_percentile(outer_wall_speeds_sorted, 90.0), 1)
+    ow_ratio = round(ow_p90 / ow_p10, 2) if ow_p10 > 0.0 else 0.0
+
+    flow_sorted = sorted(flow_samples)
+    peak_mvs_p99 = round(_percentile(flow_sorted, 99.0), 2)
 
     final_time_str = est_time_str or est_time_silent_str
     final_time_sec = parse_duration_to_seconds(final_time_str)
@@ -302,6 +562,18 @@ def _summarize_gcode_lines(
         "m104_temps": sorted(m104_set, key=_float_sort_key),
         "m140_temps": sorted(m140_set, key=_float_sort_key),
         "has_m600_pause": has_pause,
+        "physics": {
+            "total_retractions": total_retractions,
+            "retraction_peak_per_10mm": retraction_peak_per_10mm,
+            "outer_wall_speed_min": ow_min,
+            "outer_wall_speed_max": ow_max,
+            "outer_wall_speed_p10": ow_p10,
+            "outer_wall_speed_p90": ow_p90,
+            "outer_wall_speed_ratio": ow_ratio,
+            "peak_mvs_p99_mm3_s": peak_mvs_p99,
+            "use_volumetric_e": use_volumetric_e,
+            "filament_diameter_mm": round(filament_diameter, 2),
+        },
     }
 
 
@@ -342,7 +614,9 @@ def summarize_gcode_file(path: str | Path) -> dict[str, Any]:
                     }
 
                 def _iter_zip_lines() -> Iterable[str]:
-                    for member in plate_gcodes:
+                    for m_idx, member in enumerate(plate_gcodes):
+                        if m_idx > 0:
+                            yield _PLATE_BOUNDARY_SENTINEL
                         with zf.open(member, "r") as raw_stream:
                             text_stream = io.TextIOWrapper(raw_stream, encoding="utf-8", errors="replace")
                             yield from text_stream

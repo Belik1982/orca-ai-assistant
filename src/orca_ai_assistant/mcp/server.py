@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 from orca_ai_assistant.core.constants import MCP_DEFAULT_HOST, MCP_DEFAULT_PORT, PLUGIN_VERSION
 from orca_ai_assistant.orca_bridge.enums import CUSTOM_GCODE_KEYS
 from orca_ai_assistant.orca_bridge.gcode_codec import lint_custom_gcode, make_unified_diff
+from orca_ai_assistant.orca_bridge.mesh_renderer import capture_and_render_plate_preview
 from orca_ai_assistant.orca_bridge.presets import read_live_setting_value
 from orca_ai_assistant.orca_bridge.prompts import build_context_markdown
 
@@ -32,13 +33,13 @@ _ALLOWED_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost"})
 
 _SERVER_INSTRUCTIONS = (
     "You are connected to a live OrcaSlicer 2.5+ instance via Orca AI Assistant MCP.\n"
-    "- Read-only inspection tools (`get_scene_info`, `get_presets`, `get_setting`, "
+    "- Read-only inspection tools (`get_scene_info`, `render_plate_preview`, `get_presets`, `get_setting`, "
     "`run_preflight_check`, `get_last_slice_report`, `get_custom_gcode`) query live slicer state.\n"
-    "- Modify standard settings with `apply_settings` (validated & reversible via `undo_last_apply`).\n"
+    "- Modify standard settings with `apply_settings` (hardware-limit guarded & reversible via `undo_last_apply`).\n"
     "- For Printer/Filament/Layer Custom G-code (`machine_start_gcode`, `machine_end_gcode`, etc.), "
     "ALWAYS inspect first with `get_custom_gcode` and edit via `set_custom_gcode`, which runs a static "
     "safety linter and produces a unified diff.\n"
-    "- Note OrcaSlicer 2.5 host API limits: slicing, sending to printer, screenshot capture, and moving "
+    "- Note OrcaSlicer 2.5 host API limits: slicing, sending to printer, GUI screenshot capture, and moving "
     "3D plate meshes are not exposed in `orca.host` and still happen in the OrcaSlicer GUI."
 )
 
@@ -48,11 +49,41 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "description": (
             "Inspect live 3D objects on the active OrcaSlicer build plate: bounding box dimensions (X/Y/Z), "
             "volume (cm3), manifold/mesh error status, first-layer bed contact area (mm2), overhang areas "
-            "(>45 deg and >60 deg), height-to-base ratio, AMS extruder slot assignments, and plate warnings."
+            "(>45 deg and >60 deg), height-to-base ratio, orientation hints, AMS extruder slot assignments, and plate warnings."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {},
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "idempotentHint": True},
+    },
+    {
+        "name": "render_plate_preview",
+        "description": (
+            "Render an orthographic PNG preview directly from live active-plate 3D meshes (no screenshot needed) "
+            "with color-coded first-layer bed contact (cyan), overhangs >45° (red) and >60° (amber), and flat tops (green)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "object_name": {
+                    "type": "string",
+                    "description": "Optional object name filter (substring match); omit to render the entire active plate.",
+                },
+                "views": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": ["top", "front", "side", "bottom"]},
+                    "description": "Orthographic views to include horizontally (default: ['top', 'front', 'bottom']).",
+                },
+                "panel_size": {
+                    "type": "integer",
+                    "minimum": 96,
+                    "maximum": 320,
+                    "default": 240,
+                    "description": "Pixel width/height of each square view panel (96..320, default: 240).",
+                },
+            },
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": True, "idempotentHint": True},
@@ -169,6 +200,11 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
                         "required": ["key", "value"],
                         "additionalProperties": False,
                     },
+                },
+                "force": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Allow modifying protected machine_max_* limit keys or extreme temperatures (default: false).",
                 },
             },
             "required": ["changes"],
@@ -789,10 +825,18 @@ class OrcaMCPServer:
             is_error = True
             summary = f"Exception: {exc}"
 
+        extra_content: list[dict[str, Any]] = []
+        if isinstance(result, dict):
+            popped = result.pop("_mcp_extra_content", None)
+            if isinstance(popped, list):
+                extra_content = [item for item in popped if isinstance(item, dict)]
+
         self._record_call("tools/call", tool_name, not is_error, summary)
         text = json.dumps(result, ensure_ascii=False, indent=2)
+        content_blocks: list[dict[str, Any]] = [{"type": "text", "text": text}]
+        content_blocks.extend(extra_content)
         payload: dict[str, Any] = {
-            "content": [{"type": "text", "text": text}],
+            "content": content_blocks,
             "isError": bool(is_error),
         }
         if isinstance(result, dict):
@@ -861,6 +905,32 @@ class OrcaMCPServer:
             plate, _, _ = self.controller.capture_ui_snapshots(force=True, include_geometry=True, include_presets=False)
             objs = plate.get("objects") or []
             return plate, False, f"{len(objs)} object(s)"
+
+        if name == "render_plate_preview":
+            obj_filter = str(args.get("object_name") or "").strip()
+            views_arg = args.get("views")
+            views_list = views_arg if isinstance(views_arg, list) else ["top", "front", "bottom"]
+            try:
+                psize = int(args.get("panel_size") or 240)
+            except (TypeError, ValueError):
+                psize = 240
+            rendered = capture_and_render_plate_preview(
+                object_name=obj_filter,
+                views=views_list,
+                panel_size=psize,
+                lang=self.controller.storage.get_lang(),
+            )
+            if not rendered.get("ok"):
+                return rendered, True, str(rendered.get("error") or "Render failed")
+            png_b64 = str(rendered.pop("png_b64", "") or "")
+            rendered["_mcp_extra_content"] = [
+                {"type": "image", "data": png_b64, "mimeType": "image/png"}
+            ]
+            return (
+                rendered,
+                False,
+                f"Rendered {len(rendered.get('rendered_objects') or [])} obj ({rendered.get('width')}x{rendered.get('height')})",
+            )
 
         if name == "get_presets":
             include_gcode = bool(args.get("include_gcode", False))
@@ -959,6 +1029,7 @@ class OrcaMCPServer:
                 allow_gcode=False,
                 source="mcp",
                 notify_host=True,
+                force=bool(args.get("force", False)),
             )
             ok = bool(res.get("ok"))
             applied_cnt = len(res.get("applied") or [])

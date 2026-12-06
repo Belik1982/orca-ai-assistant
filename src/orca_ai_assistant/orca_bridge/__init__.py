@@ -29,7 +29,13 @@ from .gcode_codec import (
 )
 from .geometry import (
     analyze_object_meshes_numpy,
+    detect_orientation_issues,
     inspect_plate_geometry,
+    snapshot_active_plate_meshes,
+)
+from .mesh_renderer import (
+    capture_and_render_plate_preview,
+    render_meshes_orthographic_png,
 )
 from .preflight import run_preflight_checks
 from .presets import (
@@ -37,6 +43,7 @@ from .presets import (
     capture_full_preset_snapshot,
     inspect_slicer_presets,
     read_live_setting_value,
+    read_machine_limits,
 )
 from .prompts import (
     CALIBRATION_STAGES,
@@ -70,12 +77,17 @@ __all__ = [
     "make_unified_diff",
     # presets
     "read_live_setting_value",
+    "read_machine_limits",
     "inspect_slicer_presets",
     "apply_settings_to_orcaslicer",
     "capture_full_preset_snapshot",
-    # geometry
+    # geometry & mesh_renderer
     "analyze_object_meshes_numpy",
+    "detect_orientation_issues",
+    "snapshot_active_plate_meshes",
     "inspect_plate_geometry",
+    "render_meshes_orthographic_png",
+    "capture_and_render_plate_preview",
     # preflight
     "run_preflight_checks",
     # gcode_analyzer
