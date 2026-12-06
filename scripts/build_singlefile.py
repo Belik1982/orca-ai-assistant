@@ -20,7 +20,7 @@ from pathlib import Path
 
 PLUGIN_NAME = "orca-ai-assistant"
 PLUGIN_DISPLAY_NAME = "Orca AI Assistant"
-PLUGIN_VERSION = "3.2.1"
+PLUGIN_VERSION = "3.2.2"
 PLUGIN_AUTHOR = "Anton & Antigravity"
 PLUGIN_DESCRIPTION = (
     "[EN] Multilingual (EN/UA/RU) AI co-pilot & built-in MCP server for OrcaSlicer 2.5+: "

@@ -702,7 +702,7 @@ def apply_settings_to_orcaslicer(
             display_val = raw_val
         else:
             raw_val = "" if ch.get("value") is None else str(ch.get("value"))
-            norm_val, note, err = normalize_and_validate_setting(key, raw_val, cat)
+            norm_val, note, err = normalize_and_validate_setting(key, raw_val, cat, lang=l)
             if err:
                 errors.append(f"{key}: {err}")
                 continue

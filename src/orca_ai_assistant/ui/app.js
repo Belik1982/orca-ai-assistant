@@ -45,6 +45,7 @@ const STATE = {
   providers: {},
   settings: {
     language: "ru",
+    follow_slicer_language: true,
     provider: "anthropic",
     model: "",
     temperature: 0.3,
@@ -140,11 +141,6 @@ function applyStaticI18n() {
   const l = curLang();
   document.documentElement.lang = l;
 
-  ["topLangSelect", "dockLangSelect", "cfgLangSelect"].forEach(function (id) {
-    const el = document.getElementById(id);
-    if (el) el.value = l;
-  });
-
   document.querySelectorAll("[data-i18n]").forEach(function (el) {
     const k = el.getAttribute("data-i18n");
     if (k) el.textContent = t(k);
@@ -158,6 +154,12 @@ function applyStaticI18n() {
     if (k) el.title = t(k);
   });
 
+  const selectVal = (STATE.settings && STATE.settings.follow_slicer_language) ? "auto" : l;
+  ["topLangSelect", "dockLangSelect", "cfgLangSelect"].forEach(function (id) {
+    const el = document.getElementById(id);
+    if (el) el.value = selectVal;
+  });
+
   updateSendButtonUI();
   renderDefectGrid();
   renderCalibrationStages();
@@ -166,7 +168,14 @@ function applyStaticI18n() {
 }
 
 function onChangeLanguage(newLang) {
+  if (newLang === "auto") {
+    STATE.settings.follow_slicer_language = true;
+    applyStaticI18n();
+    sendAction("change_language", { language: "auto" });
+    return;
+  }
   const clean = (newLang === "uk" || newLang === "en") ? newLang : "ru";
+  STATE.settings.follow_slicer_language = false;
   STATE.settings.language = clean;
   applyStaticI18n();
   populateProvidersUI();
@@ -2593,6 +2602,8 @@ function handleHostPayload(msg) {
     _applyOptionalStateFields(msg);
     applyStaticI18n();
     populateProvidersUI();
+    renderPreflight();
+    renderChats();
     renderUsageMeter();
     if (msg.toast) showToast(msg.toast);
   } else if (msg.type === "context_updated") {

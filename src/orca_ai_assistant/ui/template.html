@@ -28,6 +28,7 @@
         <button class="btn btn-icon" id="dockTabBtn-settings" onclick="switchTab('settings')" data-i18n-title="tip_tab_settings">⚙️</button>
       </div>
       <select id="dockLangSelect" class="lang-select lang-select-compact" onchange="onChangeLanguage(this.value)" data-i18n-title="tip_lang_select">
+        <option value="auto" data-i18n="opt_lang_auto_compact"></option>
         <option value="ru">RU</option>
         <option value="uk">UA</option>
         <option value="en">EN</option>
@@ -54,6 +55,7 @@
     <div class="model-bar-right">
       <button class="pf-pill pf-ok" id="pagePreflightPill" onclick="switchTab('preflight')" data-i18n-title="tip_preflight_badge">🟢 100</button>
       <select id="topLangSelect" class="lang-select" onchange="onChangeLanguage(this.value)" data-i18n-title="tip_lang_select">
+        <option value="auto" data-i18n="opt_lang_auto_short"></option>
         <option value="ru">🇷🇺 RU</option>
         <option value="uk">🇺🇦 UA</option>
         <option value="en">🇬🇧 EN</option>
@@ -386,6 +388,7 @@
             <div class="form-group">
               <label for="cfgLangSelect" data-i18n="cfg_lbl_lang"></label>
               <select id="cfgLangSelect" class="ctrl-select" onchange="onChangeLanguage(this.value)">
+                <option value="auto" data-i18n="opt_lang_auto"></option>
                 <option value="ru">🇷🇺 Русский (Russian)</option>
                 <option value="uk">🇺🇦 Українська (Ukrainian)</option>
                 <option value="en">🇬🇧 English</option>

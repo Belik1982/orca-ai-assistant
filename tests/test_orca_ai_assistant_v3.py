@@ -2840,6 +2840,105 @@ print("ISOLATED_BUNDLE_SMOKE_OK")
             self.assertEqual(proc.returncode, 0, f"Isolated bundle import failed:\n{proc.stderr}\n{proc.stdout}")
             self.assertIn("ISOLATED_BUNDLE_SMOKE_OK", proc.stdout)
 
+    def test_dynamic_slicer_language_sync_and_localized_config_ui(self) -> None:
+        from orca_ai_assistant import render_config_ui_html
+
+        # 1. render_config_ui_html localizes all visible controls for RU / UK / EN
+        html_ru = render_config_ui_html("ru")
+        self.assertIn('<html lang="ru">', html_ru)
+        self.assertIn("Уведомления Pre-Flight о критических ошибках", html_ru)
+        self.assertIn("Автоматический ИИ-аудит G-code после каждой нарезки", html_ru)
+        self.assertIn("Сохранить", html_ru)
+        self.assertIn('"Сохранено"', html_ru)
+
+        html_uk = render_config_ui_html("uk")
+        self.assertIn('<html lang="uk">', html_uk)
+        self.assertIn("Сповіщення Pre-Flight про критичні помилки", html_uk)
+        self.assertIn("Автоматичний ШІ-аудит G-code після кожного нарізання", html_uk)
+        self.assertIn("Зберегти", html_uk)
+        self.assertIn('"Збережено"', html_uk)
+
+        html_en = render_config_ui_html("en")
+        self.assertIn('<html lang="en">', html_en)
+        self.assertIn("Pre-Flight warning notifications", html_en)
+        self.assertIn("Automatic AI G-code audit on slice", html_en)
+        self.assertIn(">Save<", html_en)
+        self.assertIn('"Saved"', html_en)
+
+        # 2. normalize_and_validate_setting honors lang while keeping EN default
+        _, _, err_ru = normalize_and_validate_setting("sparse_infill_pattern", "unknown_pat", lang="ru")
+        self.assertIn("Недопустимое значение", err_ru or "")
+        _, _, err_uk = normalize_and_validate_setting("sparse_infill_pattern", "unknown_pat", lang="uk")
+        self.assertIn("Неприпустиме значення", err_uk or "")
+
+        # 3. StorageManager follow_slicer_language + controller change_language("auto")
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch("orca_ai_assistant.core.storage._get_orca_app_info_safe", return_value={"language": "ru_RU"}), \
+                mock.patch("orca_ai_assistant.controller.controller._safe_app_info", return_value={"language": "uk_UA"}):
+            st = StorageManager(storage_dir=td)
+            self.assertEqual(st.get_lang(), "ru")
+            self.assertTrue(st.get_settings().get("follow_slicer_language"))
+
+            # Dynamic sync when slicer language changes to Ukrainian
+            self.assertEqual(st.sync_slicer_language({"language": "uk_UA"}), "uk")
+            self.assertEqual(st.get_lang(), "uk")
+
+            # Manual override pauses auto-follow
+            ctrl = AssistantController(storage=st)
+            view = RecordingView()
+            ctrl.register_page(view)
+            ctrl.handle_message_on_ui({"action": "change_language", "language": "en"}, source_view=view)
+            self.assertEqual(st.get_lang(), "en")
+            self.assertFalse(st.get_settings().get("follow_slicer_language"))
+            self.assertEqual(st.sync_slicer_language({"language": "ru_RU"}), "en")
+
+            # Switching back to "auto" re-enables slicer language sync
+            ctrl.handle_message_on_ui({"action": "change_language", "language": "auto"}, source_view=view)
+            self.assertTrue(st.get_settings().get("follow_slicer_language"))
+            self.assertEqual(st.get_lang(), "uk")
+
+        # 4. Isolated subprocess check: get_config_ui() follows app_info language while get_name() stays stable
+        script = r"""
+import sys, types
+sys.path.insert(0, r"%s")
+
+registered = []
+class FakeBase: pass
+class FakePagesBase: pass
+class FakeScriptBase: pass
+class FakePipelineBase: pass
+
+orca_mod = types.ModuleType("orca")
+orca_mod.base = FakeBase
+orca_mod.plugin = lambda cls: cls
+orca_mod.request_permissions = lambda **kw: None
+orca_mod.register_capability = lambda cls: registered.append(cls)
+orca_mod.ExecutionResult = types.SimpleNamespace(success=lambda msg="": ("ok", msg))
+orca_mod.pages = types.SimpleNamespace(PagesPluginCapabilityBase=FakePagesBase)
+orca_mod.script = types.SimpleNamespace(ScriptPluginCapabilityBase=FakeScriptBase)
+orca_mod.slicing = types.SimpleNamespace(SlicingPipelineCapabilityBase=FakePipelineBase, Step=types.SimpleNamespace(psGCodePostProcess=7))
+orca_mod.host = types.SimpleNamespace(app_info=lambda: {"language": "ru_RU"})
+sys.modules["orca"] = orca_mod
+sys.modules["orca.host"] = orca_mod.host
+
+import orca_ai_assistant as pkg
+pkg.OrcaAIAssistantPlugin().register_capabilities()
+page = registered[0]()
+dock = registered[1]()
+assert page.get_name() == "Orca AI Assistant"
+cfg_html = page.get_config_ui()
+assert "Уведомления Pre-Flight о критических ошибках" in cfg_html
+assert "Сохранить" in cfg_html
+res = dock.execute()
+assert "открыта" in res[1]
+print("DYNAMIC_SLICER_I18N_OK")
+""" % str(SRC_DIR)
+        with tempfile.TemporaryDirectory() as td:
+            env_vars = dict(os.environ, APPDATA=td, XDG_CONFIG_HOME=td, HOME=td, USERPROFILE=td)
+            proc = subprocess.run([sys.executable, "-B", "-c", script], capture_output=True, text=True, env=env_vars, check=False)
+        self.assertEqual(proc.returncode, 0, f"stderr: {proc.stderr}\nstdout: {proc.stdout}")
+        self.assertIn("DYNAMIC_SLICER_I18N_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

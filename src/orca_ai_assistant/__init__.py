@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 import os
 import sys
 from pathlib import Path
@@ -46,7 +47,14 @@ from orca_ai_assistant.controller.controller import (
     load_asset,
     load_ui_html,
 )
-from orca_ai_assistant.core.constants import MCP_DEFAULT_PORT, PLUGIN_ID, PLUGIN_VERSION
+from orca_ai_assistant.core.constants import (
+    MCP_DEFAULT_PORT,
+    PLUGIN_ID,
+    PLUGIN_VERSION,
+    detect_default_language,
+    norm_lang,
+    tr,
+)
 from orca_ai_assistant.core.storage import get_plugin_storage_dir
 
 
@@ -90,8 +98,38 @@ _NETWORK_HTTP_HOSTS: list[str] = [
     "http://127.0.0.1",
 ]
 
-_CONFIG_UI_HTML = f"""<!DOCTYPE html>
-<html lang="en">
+def render_config_ui_html(lang: str = "en") -> str:
+    """Render the native OrcaSlicer Plugins -> Settings micro-page localized to `lang`."""
+    l = norm_lang(lang)
+    pf_title = tr(
+        l,
+        "Уведомления Pre-Flight о критических ошибках",
+        "Сповіщення Pre-Flight про критичні помилки",
+        "Pre-Flight warning notifications",
+    )
+    pf_desc = tr(
+        l,
+        "Показывать нативный баннер OrcaSlicer после нарезки, если Pre-Flight обнаружил критические проблемы (бесплатно, 0 токенов ИИ).",
+        "Показувати нативний банер OrcaSlicer після нарізання, якщо Pre-Flight виявив критичні проблеми (безкоштовно, 0 токенів ШІ).",
+        "Show a native OrcaSlicer banner after slicing when critical Pre-Flight issues are detected (free, 0 AI tokens).",
+    )
+    audit_title = tr(
+        l,
+        "Автоматический ИИ-аудит G-code после каждой нарезки",
+        "Автоматичний ШІ-аудит G-code після кожного нарізання",
+        "Automatic AI G-code audit on slice",
+    )
+    audit_desc = tr(
+        l,
+        "Автоматически отправлять сводку G-code в ИИ-чат при каждой нарезке (тратит токены выбранного API).",
+        "Автоматично надсилати зведення G-code у ШІ-чат під час кожного нарізання (витрачає токени обраного API).",
+        "Automatically send a sliced G-code summary to AI chat on every slice (uses API tokens).",
+    )
+    save_label = tr(l, "Сохранить", "Зберегти", "Save")
+    saved_label_js = json.dumps(tr(l, "Сохранено", "Збережено", "Saved"), ensure_ascii=False)
+
+    return f"""<!DOCTYPE html>
+<html lang="{l}">
 <head>
 <meta charset="utf-8" />
 <style>
@@ -137,24 +175,25 @@ _CONFIG_UI_HTML = f"""<!DOCTYPE html>
   <label class="item">
     <input type="checkbox" id="preflight_notifications" />
     <span>
-      <strong>Pre-Flight warning notifications</strong>
-      <span class="desc">Show a native OrcaSlicer banner after slicing when critical Pre-Flight issues are detected.</span>
+      <strong>{pf_title}</strong>
+      <span class="desc">{pf_desc}</span>
     </span>
   </label>
   <label class="item">
     <input type="checkbox" id="enable_slicing_audit" />
     <span>
-      <strong>Automatic AI G-code audit on slice</strong>
-      <span class="desc">Automatically send a sliced G-code summary to AI chat during the G-code post-process step.</span>
+      <strong>{audit_title}</strong>
+      <span class="desc">{audit_desc}</span>
     </span>
   </label>
   <div class="actions">
-    <button id="saveBtn" type="button">Save</button>
+    <button id="saveBtn" type="button">{save_label}</button>
     <span id="status"></span>
   </div>
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
+const SAVED_LABEL = {saved_label_js};
 let currentCfg = {{ preflight_notifications: true, enable_slicing_audit: false }};
 if (window.orca && typeof window.orca.onConfig === "function") {{
   window.orca.onConfig((cfg) => {{
@@ -171,7 +210,7 @@ $("saveBtn").addEventListener("click", () => {{
   if (window.orca && typeof window.orca.saveConfig === "function") {{
     window.orca.saveConfig(next);
   }}
-  $("status").textContent = "Saved";
+  $("status").textContent = SAVED_LABEL;
 }});
 </script>
 </body>
@@ -218,6 +257,7 @@ if _PAGES_BASE is not None:
         def get_ui(self) -> str:
             ctrl = get_controller()
             ctrl.register_page(self)
+            ctrl.storage.sync_slicer_language()
             self._sync_native_config(ctrl)
             ctrl.sync_mcp_server(emit_update=False)
             return load_ui_html(view_mode="page")
@@ -235,7 +275,17 @@ if _PAGES_BASE is not None:
             }
 
         def get_config_ui(self) -> str:
-            return _CONFIG_UI_HTML
+            try:
+                lang = get_controller().storage.sync_slicer_language()
+            except Exception:
+                app_info = None
+                try:
+                    if orca is not None and hasattr(orca, "host"):
+                        app_info = orca.host.app_info()
+                except Exception:
+                    app_info = None
+                lang = detect_default_language(app_info if isinstance(app_info, dict) else None)
+            return render_config_ui_html(lang)
 
         def _sync_native_config(self, ctrl: AssistantController) -> None:
             try:
@@ -277,8 +327,16 @@ if _SCRIPT_BASE is not None:
 
         def execute(self) -> Any:
             ctrl = get_controller()
+            lang = ctrl.storage.sync_slicer_language()
             ctrl.open_dock_panel()
-            return orca.ExecutionResult.success("Orca AI Assistant dock panel opened.")
+            return orca.ExecutionResult.success(
+                tr(
+                    lang,
+                    "Док-панель Orca AI Assistant открыта.",
+                    "Док-панель Orca AI Assistant відкрито.",
+                    "Orca AI Assistant dock panel opened.",
+                )
+            )
 else:
     OrcaAIDockScript = None  # type: ignore[assignment]
 
@@ -358,4 +416,5 @@ __all__ = [
     "get_controller",
     "load_asset",
     "load_ui_html",
+    "render_config_ui_html",
 ]

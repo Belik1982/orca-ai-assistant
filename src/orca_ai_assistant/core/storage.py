@@ -21,6 +21,7 @@ from .constants import (
     RETIRED_MODEL_MIGRATIONS,
     default_favorites,
     default_settings,
+    detect_default_language,
     norm_lang,
     tr,
 )
@@ -297,7 +298,7 @@ class StorageManager:
                         pass
             elif k == "mcp_port":
                 merged["mcp_port"] = self._sanitize_mcp_port(v)
-            elif k in ("mcp_enabled", "mcp_require_auth", "mcp_allow_write", "mcp_allow_gcode_write"):
+            elif k in ("mcp_enabled", "mcp_require_auth", "mcp_allow_write", "mcp_allow_gcode_write", "follow_slicer_language"):
                 merged[k] = bool(v)
             elif k == "mcp_token":
                 merged["mcp_token"] = str(v or "").strip()
@@ -305,6 +306,11 @@ class StorageManager:
                 merged[k] = v
 
         merged["language"] = norm_lang(merged.get("language", defaults["language"]))
+        if merged.get("follow_slicer_language", True) and isinstance(app_info, dict) and str(app_info.get("language") or "").strip():
+            slicer_lang = detect_default_language(app_info)
+            if slicer_lang != merged["language"]:
+                merged["language"] = slicer_lang
+                needs_save = True
 
         # Migrate retired active model ID
         cur_model = str(merged.get("model") or "")
@@ -415,6 +421,21 @@ class StorageManager:
         with self._lock:
             return norm_lang(self._settings.get("language", "ru"))
 
+    def sync_slicer_language(self, app_info: dict[str, Any] | None = None) -> str:
+        """If follow_slicer_language is enabled and OrcaSlicer exposes a UI language, sync to it."""
+        info = app_info if app_info is not None else _get_orca_app_info_safe()
+        with self._lock:
+            if (
+                self._settings.get("follow_slicer_language", True)
+                and isinstance(info, dict)
+                and str(info.get("language") or "").strip()
+            ):
+                slicer_lang = detect_default_language(info)
+                if slicer_lang != self._settings.get("language"):
+                    self._settings["language"] = slicer_lang
+                    self._save_json(self._settings_file, self._settings)
+            return norm_lang(self._settings.get("language", "ru"))
+
     def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             for k, v in patch.items():
@@ -436,7 +457,7 @@ class StorageManager:
                             pass
                 elif k == "mcp_port":
                     self._settings["mcp_port"] = self._sanitize_mcp_port(v)
-                elif k in ("mcp_enabled", "mcp_require_auth", "mcp_allow_write", "mcp_allow_gcode_write"):
+                elif k in ("mcp_enabled", "mcp_require_auth", "mcp_allow_write", "mcp_allow_gcode_write", "follow_slicer_language"):
                     self._settings[k] = bool(v)
                 elif k == "mcp_token":
                     self._settings["mcp_token"] = str(v or "").strip()

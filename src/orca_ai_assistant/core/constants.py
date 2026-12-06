@@ -4,7 +4,7 @@ import os
 from typing import Any
 
 PLUGIN_ID = "orca-ai-assistant"
-PLUGIN_VERSION = "3.2.1"
+PLUGIN_VERSION = "3.2.2"
 SUPPORTED_LANGUAGES = ("ru", "uk", "en")
 MCP_DEFAULT_HOST = "127.0.0.1"
 MCP_DEFAULT_PORT = 18765
@@ -85,6 +85,7 @@ def default_settings(orca_app_info: dict[str, Any] | None = None) -> dict[str, A
     return {
         "schema_version": 4,
         "language": detect_default_language(orca_app_info),
+        "follow_slicer_language": True,
         "provider": "anthropic",
         "model": "claude-opus-5-5",
         "temperature": 0.3,

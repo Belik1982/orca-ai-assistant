@@ -1,5 +1,11 @@
 # Changelog
 
+## [3.2.2] - 2026-12-06
+### Added
+- **Dynamic OrcaSlicer Language Sync (`follow_slicer_language`, `StorageManager.sync_slicer_language()`)**: Automatically follows OrcaSlicer's UI language (`orca.host.app_info()["language"]`), with a **`🌐 Auto (OrcaSlicer language)`** option in all language selectors (Tab, Dock, Settings) alongside manual `RU / UA / EN` overrides.
+- **Dynamically Localized Native Config UI & Dock Script (`render_config_ui_html`)**: OrcaSlicer's **Plugins → Settings** micro-page now renders in the active language (`RU / UK / EN`, including explicit token-cost notice for Auto AI G-code Audit and localized `Save`/`Saved` controls), and `OrcaAIDockScript.execute()` returns a localized result while keeping capability `get_name()` stable.
+- **Localized Setting Validation & Normalization (`enums.py`, `presets.py`)**: All enum/boolean/percentage normalization notes and validation errors now localize across `RU / UK / EN`.
+
 ## [3.2.1] - 2026-12-06
 ### Changed
 - Updated `[tool.orcaslicer.plugin]` `description` (and `pyproject.toml`) to reflect all `v3.2.0` features in a compact multilingual (`EN / UA / RU`) single-line format compatible with OrcaSlicer's PEP 723 metadata parser.

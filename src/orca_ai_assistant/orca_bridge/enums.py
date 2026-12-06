@@ -3,6 +3,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from ..core.constants import tr
+
 # ============================================================================
 # ORCASLICER 2.5.2 VERIFIED SETTINGS CATALOG, CUSTOM G-CODE KEYS & ENUM RULES
 # ============================================================================
@@ -871,8 +873,9 @@ def _normalize_single_bool(token: str) -> tuple[str | None, bool]:
 
 def normalize_and_validate_setting(
     key: str,
-    value: str,
+    value: Any,
     category: str = "",
+    lang: str = "en",
 ) -> tuple[str, str | None, str | None]:
     """
     Validate and normalize an OrcaSlicer setting value before tx.set().
@@ -882,7 +885,12 @@ def normalize_and_validate_setting(
     """
     k = str(key or "").strip()
     if not k:
-        return "", None, "Empty setting key"
+        return "", None, tr(
+            lang,
+            "Пустой ключ настройки",
+            "Порожній ключ налаштування",
+            "Empty setting key",
+        )
 
     # Custom G-code must NEVER be stripped or enum-coerced
     if k in CUSTOM_GCODE_KEYS:
@@ -895,7 +903,12 @@ def normalize_and_validate_setting(
         return (
             raw,
             None,
-            "Key 'overhang_speed_classic' is deprecated in OrcaSlicer 2.5.2. Use 'enable_overhang_speed' instead.",
+            tr(
+                lang,
+                "Ключ 'overhang_speed_classic' устарел в OrcaSlicer 2.5.2. Используйте 'enable_overhang_speed'.",
+                "Ключ 'overhang_speed_classic' застарів у OrcaSlicer 2.5.2. Використовуйте 'enable_overhang_speed'.",
+                "Key 'overhang_speed_classic' is deprecated in OrcaSlicer 2.5.2. Use 'enable_overhang_speed' instead.",
+            ),
         )
 
     # 1. Enum validation & alias normalization
@@ -903,7 +916,16 @@ def normalize_and_validate_setting(
         valid_values = ENUM_VALID_VALUES[k]
         matched, changed = _match_single_enum(k, raw, valid_values)
         if matched is not None:
-            note = f"Normalized '{raw}' -> '{matched}'" if changed else None
+            note = (
+                tr(
+                    lang,
+                    f"Нормализовано '{raw}' -> '{matched}'",
+                    f"Нормалізовано '{raw}' -> '{matched}'",
+                    f"Normalized '{raw}' -> '{matched}'",
+                )
+                if changed
+                else None
+            )
             return matched, note, None
 
         # Multi-extruder comma-separated printer enums (e.g. z_hop_types = "Normal Lift,Normal Lift")
@@ -922,21 +944,44 @@ def normalize_and_validate_setting(
                     any_changed = True
             if all_ok and norm_parts:
                 joined = ",".join(norm_parts)
-                note = f"Normalized '{raw}' -> '{joined}'" if any_changed or joined != raw else None
+                note = (
+                    tr(
+                        lang,
+                        f"Нормализовано '{raw}' -> '{joined}'",
+                        f"Нормалізовано '{raw}' -> '{joined}'",
+                        f"Normalized '{raw}' -> '{joined}'",
+                    )
+                    if any_changed or joined != raw
+                    else None
+                )
                 return joined, note, None
 
         valid_str = ", ".join(valid_values)
         return (
             raw,
             None,
-            f"Invalid value '{raw}' for '{k}'. Valid values: {valid_str}",
+            tr(
+                lang,
+                f"Недопустимое значение '{raw}' для '{k}'. Допустимые значения: {valid_str}",
+                f"Неприпустиме значення '{raw}' для '{k}'. Допустимі значення: {valid_str}",
+                f"Invalid value '{raw}' for '{k}'. Valid values: {valid_str}",
+            ),
         )
 
     # 2. Boolean normalization ("true"/"false"/"yes"/"no" -> "1"/"0")
     if k in BOOL_KEYS:
         norm_b, changed = _normalize_single_bool(raw)
         if norm_b is not None:
-            note = f"Normalized '{raw}' -> '{norm_b}'" if changed else None
+            note = (
+                tr(
+                    lang,
+                    f"Нормализовано '{raw}' -> '{norm_b}'",
+                    f"Нормалізовано '{raw}' -> '{norm_b}'",
+                    f"Normalized '{raw}' -> '{norm_b}'",
+                )
+                if changed
+                else None
+            )
             return norm_b, note, None
 
         if "," in raw and normalize_setting_category(k, category) == "printer":
@@ -954,22 +999,55 @@ def normalize_and_validate_setting(
                     any_changed = True
             if all_ok and norm_parts:
                 joined = ",".join(norm_parts)
-                note = f"Normalized '{raw}' -> '{joined}'" if any_changed or joined != raw else None
+                note = (
+                    tr(
+                        lang,
+                        f"Нормализовано '{raw}' -> '{joined}'",
+                        f"Нормалізовано '{raw}' -> '{joined}'",
+                        f"Normalized '{raw}' -> '{joined}'",
+                    )
+                    if any_changed or joined != raw
+                    else None
+                )
                 return joined, note, None
 
-        return raw, None, f"Invalid boolean value '{raw}' for '{k}'. Expected '1' or '0'."
+        return raw, None, tr(
+            lang,
+            f"Некорректное булево значение '{raw}' для '{k}'. Ожидается '1' или '0'.",
+            f"Некоректне булеве значення '{raw}' для '{k}'. Очікується '1' або '0'.",
+            f"Invalid boolean value '{raw}' for '{k}'. Expected '1' or '0'.",
+        )
 
     # 3. coPercent normalization (ensure trailing '%')
     if k in PERCENT_KEYS:
         m_pct = _PERCENT_RE.match(raw)
         if m_pct:
             clean = f"{m_pct.group(1)}%"
-            note = f"Normalized '{raw}' -> '{clean}'" if clean != raw else None
+            note = (
+                tr(
+                    lang,
+                    f"Нормализовано '{raw}' -> '{clean}'",
+                    f"Нормалізовано '{raw}' -> '{clean}'",
+                    f"Normalized '{raw}' -> '{clean}'",
+                )
+                if clean != raw
+                else None
+            )
             return clean, note, None
         if _NUMBER_RE.match(raw):
             clean = f"{raw}%"
-            return clean, f"Added '%' -> '{clean}'", None
-        return raw, None, f"Invalid percentage value '{raw}' for '{k}'. Expected a value like '25%'."
+            return clean, tr(
+                lang,
+                f"Добавлен '%' -> '{clean}'",
+                f"Додано '%' -> '{clean}'",
+                f"Added '%' -> '{clean}'",
+            ), None
+        return raw, None, tr(
+            lang,
+            f"Некорректное процентное значение '{raw}' для '{k}'. Ожидается формат вроде '25%'.",
+            f"Некоректне відсоткове значення '{raw}' для '{k}'. Очікується формат на кшталт '25%'.",
+            f"Invalid percentage value '{raw}' for '{k}'. Expected a value like '25%'.",
+        )
 
     # 4. Integer percentage fan keys (strip trailing '%' if provided by AI)
     if k in INT_PERCENT_KEYS:
@@ -979,16 +1057,35 @@ def normalize_and_validate_setting(
             try:
                 num_int = int(round(float(num_str)))
                 clean = str(max(0, min(100, num_int)))
-                return clean, f"Normalized '{raw}' -> '{clean}'", None
+                return clean, tr(
+                    lang,
+                    f"Нормализовано '{raw}' -> '{clean}'",
+                    f"Нормалізовано '{raw}' -> '{clean}'",
+                    f"Normalized '{raw}' -> '{clean}'",
+                ), None
             except ValueError:
                 pass
         if _NUMBER_RE.match(raw):
             try:
                 num_val = float(raw)
                 if num_val < 0 or num_val > 100:
-                    return raw, None, f"Value '{raw}' for '{k}' is out of range (0..100)."
+                    return raw, None, tr(
+                        lang,
+                        f"Значение '{raw}' для '{k}' вне диапазона (0..100).",
+                        f"Значення '{raw}' для '{k}' поза межами (0..100).",
+                        f"Value '{raw}' for '{k}' is out of range (0..100).",
+                    )
                 clean = str(int(round(num_val)))
-                note = f"Normalized '{raw}' -> '{clean}'" if clean != raw else None
+                note = (
+                    tr(
+                        lang,
+                        f"Нормализовано '{raw}' -> '{clean}'",
+                        f"Нормалізовано '{raw}' -> '{clean}'",
+                        f"Normalized '{raw}' -> '{clean}'",
+                    )
+                    if clean != raw
+                    else None
+                )
                 return clean, note, None
             except ValueError:
                 pass

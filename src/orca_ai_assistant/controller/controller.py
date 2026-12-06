@@ -1041,6 +1041,7 @@ class AssistantController:
 
         # ---- Actions that refresh / require snapshots ----
         if action in ("init", "ready"):
+            self.storage.sync_slicer_language()
             # Reuse fresh cache when opening Dock right after Tab so it never freezes.
             plate, presets, preflight = self.capture_ui_snapshots(force=False)
             full_state = self._build_full_state(plate, presets, preflight)
@@ -1048,8 +1049,31 @@ class AssistantController:
             return
 
         if action == "change_language":
-            new_lang = norm_lang(data.get("language", "ru"))
-            updated = self.storage.update_settings({"language": new_lang})
+            raw_lang = str(data.get("language") or "").strip().lower()
+            if raw_lang == "auto":
+                new_lang = detect_default_language(_safe_app_info())
+                updated = self.storage.update_settings({
+                    "language": new_lang,
+                    "follow_slicer_language": True,
+                })
+                toast_msg = tr(
+                    new_lang,
+                    "🌐 Язык синхронизирован с OrcaSlicer (Русский)",
+                    "🌐 Мову синхронізовано з OrcaSlicer (Українська)",
+                    "🌐 Language synced with OrcaSlicer (English)",
+                )
+            else:
+                new_lang = norm_lang(raw_lang or "ru")
+                updated = self.storage.update_settings({
+                    "language": new_lang,
+                    "follow_slicer_language": False,
+                })
+                toast_msg = tr(
+                    new_lang,
+                    "🇷🇺 Язык переключён на Русский",
+                    "🇺🇦 Мову перемкнено на Українську",
+                    "🇬🇧 Language switched to English",
+                )
             self.emit({
                 "type": "settings_updated",
                 "settings": updated,
@@ -1066,12 +1090,7 @@ class AssistantController:
                 "preflight": preflight,
                 "last_slice": last_slice,
                 "slice_delta": slice_delta,
-                "toast": tr(
-                    new_lang,
-                    "🇷🇺 Язык переключён на Русский",
-                    "🇺🇦 Мову перемкнено на Українську",
-                    "🇬🇧 Language switched to English",
-                ),
+                "toast": toast_msg,
             })
             return
 
