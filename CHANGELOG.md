@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.3.1] - 2026-12-09
+### Fixed
+- **Eliminated Repeated Per-Slice `fs_read` Permission Popups (`__init__.py`, `controller.py`)**: Declared a one-time folder-level `fs_read` tree-grant (`.../orcaslicer_model/*`) in `orca.request_permissions(...)` using zero-I/O environment resolution (never triggering `tempfile` write probes), so users approve access once instead of on every slice, plus graceful session-level backoff if read permission is explicitly denied.
+
+### Changed
+- **Redesigned Plugin Icon (`assets/icon.svg`, `assets/logo_512.png`, `__init__.py`)**: Introduced the new **Nozzle + Layer + AI Spark** icon across OrcaSlicer's topbar (`icon.svg` NanoSVG-safe vector) and OrcaCloud / READMEs (`assets/logo_512.png`), and updated `_resolve_icon_path()` to refresh outdated cached `icon.svg` files in `plugin_data` upon upgrade without redundant writes.
+
 ## [3.3.0] - 2026-12-09
 ### Added
 - **Pure-NumPy Sliced G-code & Support PNG Renderer (`slice_renderer.py`, MCP `render_slice_preview`, `back` view)**: Zero-dependency orthographic Z-buffered renderer (`front`, `side`, `back`, `bottom`, `top` views across both `slice_renderer.py` and `mesh_renderer.py`) visualizing exterior walls (orange), tree/normal supports (green), support interfaces (dark green), overhangs/bridges (blue), brim/skirt/prime tower (cyan), and seams (white), with 540 uniform Z-buckets, deterministic Z-buffer max-depth masking, PrusaSlicer feature mapping, and a single-entry file parse cache.

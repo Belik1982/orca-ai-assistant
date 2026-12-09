@@ -1014,6 +1014,11 @@ names = [cls().get_name() for cls in registered_caps]
 assert names == ["Orca AI Assistant", "Orca AI: Dock Panel", "Orca AI: G-code Audit"], names
 assert requested_perms and requested_perms[0]["threading"] is True
 assert len(requested_perms[0]["network_http"]) == 13
+fs_grants = requested_perms[0].get("fs_read") or []
+assert len(fs_grants) == 1, fs_grants
+import pathlib as _pl, os as _os
+gp = _pl.Path(fs_grants[0])
+assert gp.name == "*" and gp.parent.name == "orcaslicer_model" and gp.parent.is_absolute(), fs_grants
 print("STABLE_CAPS_OK")
 """ % str(SRC_DIR)
         with tempfile.TemporaryDirectory() as td:
@@ -1837,6 +1842,32 @@ console.log("MARKDOWN_JS_OK");
             self.assertEqual(upd["last_slice"]["total_filament_g"], 40.0)
             self.assertEqual(upd["preflight"]["status"], "danger")
             self.assertEqual(len(env.notifications), 1)
+
+    def test_gcode_export_fs_read_denial_backoff(self) -> None:
+        env = FakeOrcaEnvironment()
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch("orca_ai_assistant.controller.controller.orca", env.orca):
+            ctrl = AssistantController(storage=StorageManager(td))
+            evt = types.SimpleNamespace(name="GCodeExportFinished")
+            ctx = types.SimpleNamespace(code="Ok", msg=str(Path(td) / "denied.gcode"))
+
+            with mock.patch("orca_ai_assistant.controller.controller.summarize_gcode_file", side_effect=PermissionError("denied")):
+                ctrl._worker_on_gcode_exported(ctx.msg, auto_audit=False)
+                self.assertTrue(ctrl._gcode_fs_read_denied)
+
+            # Subsequent GCodeExportFinished events must short-circuit without calling handle_sliced_gcode_file
+            with mock.patch.object(ctrl, "handle_sliced_gcode_file") as mock_handle:
+                ctrl.handle_lifecycle_event(evt, ctx)
+                mock_handle.assert_not_called()
+
+            # Error dict mentioning permission/audit denial also latches backoff
+            ctrl._gcode_fs_read_denied = False
+            with mock.patch(
+                "orca_ai_assistant.controller.controller.summarize_gcode_file",
+                return_value={"ok": False, "error": "Audit permission denied for file"},
+            ):
+                ctrl._worker_on_gcode_exported(ctx.msg, auto_audit=False)
+                self.assertTrue(ctrl._gcode_fs_read_denied)
 
     def test_multiplate_active_plate_filtering_and_fallback(self) -> None:
         env = FakeOrcaEnvironment()
@@ -3020,8 +3051,17 @@ assert 'data-view="page"' in page_html
 assert 'data-view="dock"' in dock_html
 assert "__INLINE_" not in page_html and "__INLINE_" not in dock_html
 
+stale_icon = pathlib.Path(r"{td}") / "icon.svg"
+stale_icon.write_text("<svg>old</svg>", encoding="utf-8")
+
 icon_path = pathlib.Path(page.get_icon())
-assert icon_path.is_file() and "<svg" in icon_path.read_text(encoding="utf-8")
+icon_content = icon_path.read_text(encoding="utf-8")
+assert icon_path.is_file() and "<svg" in icon_content
+assert "linearGradient" in icon_content and "brass" in icon_content
+mtime_first = icon_path.stat().st_mtime_ns
+icon_path_2 = pathlib.Path(page.get_icon())
+assert icon_path_2 == icon_path
+assert icon_path_2.stat().st_mtime_ns == mtime_first
 print("ISOLATED_BUNDLE_SMOKE_OK")
 """
             isolated_env = dict(os.environ)

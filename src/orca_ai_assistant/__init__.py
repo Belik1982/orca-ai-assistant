@@ -231,11 +231,17 @@ def _resolve_icon_path() -> str:
     except Exception:
         pass
 
-    # 2) Single-file bundle: materialize once into plugin storage directory if missing
+    # 2) Single-file bundle: materialize into plugin storage directory and refresh if outdated
     try:
         storage_icon = get_plugin_storage_dir() / "icon.svg"
-        if not storage_icon.is_file() or storage_icon.stat().st_size == 0:
-            svg_text = load_asset("assets/icon.svg")
+        svg_text = load_asset("assets/icon.svg")
+        existing = ""
+        if storage_icon.is_file():
+            try:
+                existing = storage_icon.read_text(encoding="utf-8")
+            except Exception:
+                existing = ""
+        if existing != svg_text:
             storage_icon.parent.mkdir(parents=True, exist_ok=True)
             storage_icon.write_text(svg_text, encoding="utf-8")
         return str(storage_icon)
@@ -369,6 +375,40 @@ else:
     OrcaAIGcodeAuditor = None  # type: ignore[assignment]
 
 
+def _get_orca_model_temp_fs_read_grants() -> list[str]:
+    """Return OrcaSlicer's temp model folder tree-grant without disk probe I/O."""
+    candidates: list[str] = []
+    if sys.platform == "win32":
+        for var in ("TMP", "TEMP"):
+            val = str(os.environ.get(var) or "").strip()
+            if val:
+                candidates.append(val)
+                break
+        if not candidates:
+            local_app = str(os.environ.get("LOCALAPPDATA") or "").strip()
+            if local_app:
+                candidates.append(os.path.join(local_app, "Temp"))
+            else:
+                profile = str(os.environ.get("USERPROFILE") or "").strip()
+                if profile:
+                    candidates.append(os.path.join(profile, "AppData", "Local", "Temp"))
+    else:
+        for var in ("TMPDIR", "TMP", "TEMP"):
+            val = str(os.environ.get(var) or "").strip()
+            if val:
+                candidates.append(val)
+                break
+        if not candidates:
+            candidates.append("/tmp")
+
+    for raw_base in candidates:
+        norm = os.path.normpath(raw_base)
+        p = Path(norm)
+        if p.is_absolute():
+            return [str(p / "orcaslicer_model" / "*")]
+    return []
+
+
 if orca is not None and hasattr(orca, "plugin") and hasattr(orca, "base"):
     @orca.plugin
     class OrcaAIAssistantPlugin(orca.base):
@@ -383,12 +423,23 @@ if orca is not None and hasattr(orca, "plugin") and hasattr(orca, "base"):
             socket_grants = [f"('127.0.0.1', {MCP_DEFAULT_PORT})"]
             if mcp_port != MCP_DEFAULT_PORT and 1024 <= mcp_port <= 65535:
                 socket_grants.append(f"('127.0.0.1', {mcp_port})")
+            fs_read_grants = _get_orca_model_temp_fs_read_grants()
             try:
                 orca.request_permissions(
+                    fs_read=fs_read_grants,
                     network_http=_NETWORK_HTTP_HOSTS,
                     network_socket=socket_grants,
                     threading=True,
                 )
+            except TypeError:
+                try:
+                    orca.request_permissions(
+                        network_http=_NETWORK_HTTP_HOSTS,
+                        network_socket=socket_grants,
+                        threading=True,
+                    )
+                except Exception:
+                    pass
             except Exception:
                 pass
 

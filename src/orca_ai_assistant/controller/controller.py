@@ -206,6 +206,7 @@ class AssistantController:
         self._last_gcode_path: str = ""
         self._last_slice_ts: float = 0.0
         self._last_slice_render_data: dict[str, Any] | None = None
+        self._gcode_fs_read_denied: bool = False
         self._text_only_models: set[str] = set()
 
         self._snapshot_stale: bool = True
@@ -650,7 +651,7 @@ class AssistantController:
             event_name = event_name.rsplit(".", 1)[-1]
 
         if event_name == "GCodeExportFinished":
-            if not _is_lifecycle_ok(ctx):
+            if not _is_lifecycle_ok(ctx) or self._gcode_fs_read_denied:
                 return
             gcode_path = str(getattr(ctx, "msg", "") or "").strip()
             if gcode_path:
@@ -724,13 +725,21 @@ class AssistantController:
         ).start()
 
     def _worker_on_gcode_exported(self, gcode_path: str, auto_audit: bool = False) -> None:
+        if self._gcode_fs_read_denied:
+            return
         lang = self.storage.get_lang()
         try:
             summary = summarize_gcode_file(gcode_path, include_render_data=True)
+        except PermissionError:
+            self._gcode_fs_read_denied = True
+            return
         except Exception:
             return
 
         if not isinstance(summary, dict) or summary.get("error"):
+            err_lower = str((summary or {}).get("error") or "").lower()
+            if any(tok in err_lower for tok in ("permission", "denied", "audit")):
+                self._gcode_fs_read_denied = True
             return
 
         render_data = summary.pop("_render_data", None)
