@@ -56,6 +56,8 @@
   "tip_auto_ctx": "Автоматически передавать 3D-геометрию, профили и Pre-Flight в ИИ",
   "chk_include_gcode": "📜 Start/End G-code",
   "tip_include_gcode": "Приложить пользовательский Start/End/Layer G-code принтера и филамента в запрос к ИИ",
+  "chk_attach_preview": "🖼 Превью (модель/нарезка)",
+  "tip_attach_preview": "Прикладывать 4-ракурсное PNG-превью нарезки с поддержками (или 3D-модель, если ещё не нарезано) в vision-чаты",
   "q_full_audit": "🔍 Полный аудит",
   "q_supports": "📐 Нависания и поддержки",
   "q_strength": "💪 Прочность",

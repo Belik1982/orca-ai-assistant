@@ -19,11 +19,14 @@ from .geometry import (
     snapshot_active_plate_meshes,
 )
 
-SUPPORTED_VIEWS: tuple[str, ...] = ("top", "front", "side", "bottom")
+SUPPORTED_VIEWS: tuple[str, ...] = ("top", "front", "side", "back", "bottom")
 DEFAULT_VIEWS: tuple[str, ...] = ("top", "front", "bottom")
 
-# 5x7 bitmap glyphs for crisp corner panel labels (TOP, FRONT, SIDE, BOTTOM)
+# 5x7 bitmap glyphs for crisp corner panel labels (TOP, FRONT, SIDE, BACK, BOTTOM)
 _FONT_5X7: dict[str, tuple[str, ...]] = {
+    "A": ("01110", "10001", "10001", "11111", "10001", "10001", "10001"),
+    "C": ("01111", "10000", "10000", "10000", "10000", "10000", "01111"),
+    "K": ("10001", "10010", "10100", "11000", "10100", "10010", "10001"),
     "T": ("11111", "00100", "00100", "00100", "00100", "00100", "00100"),
     "O": ("01110", "10001", "10001", "10001", "10001", "10001", "01110"),
     "P": ("11110", "10001", "10001", "11110", "10000", "10000", "10000"),
@@ -52,7 +55,13 @@ def encode_rgb_png(rgb_array: Any) -> bytes:
     return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
 
 
-def _stamp_label(canvas: Any, x0: int, y0: int, text: str) -> None:
+def _stamp_label(
+    canvas: Any,
+    x0: int,
+    y0: int,
+    text: str,
+    color: tuple[int, int, int] = (45, 55, 72),
+) -> None:
     if np is None:
         return
     h, w, _ = canvas.shape
@@ -70,7 +79,7 @@ def _stamp_label(canvas: Any, x0: int, y0: int, text: str) -> None:
                 if bit == "1":
                     px = cx + rx
                     if 0 <= px < w:
-                        canvas[py, px] = (45, 55, 72)
+                        canvas[py, px] = color
         cx += 6
 
 
@@ -99,6 +108,9 @@ def _render_panel(
     elif view_name == "side":
         u_i, v_i, d_i, flip_u, flip_v, flip_d = 1, 2, 0, False, True, False
         view_dir = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    elif view_name == "back":
+        u_i, v_i, d_i, flip_u, flip_v, flip_d = 0, 2, 1, True, True, False
+        view_dir = np.array([0.0, 1.0, 0.0], dtype=np.float64)
     else:  # "bottom"
         u_i, v_i, d_i, flip_u, flip_v, flip_d = 0, 1, 2, False, False, True
         view_dir = np.array([0.0, 0.0, -1.0], dtype=np.float64)

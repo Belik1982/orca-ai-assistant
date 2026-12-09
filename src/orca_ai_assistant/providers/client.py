@@ -136,6 +136,11 @@ def _extract_http_error_text(http_err: urllib.error.HTTPError) -> str:
             return str(msg)
     except Exception:
         pass
+    finally:
+        try:
+            http_err.close()
+        except Exception:
+            pass
     return (raw[:400] if raw else str(http_err))
 
 
@@ -479,6 +484,31 @@ def fetch_provider_models(
     return {"ok": True, "models": final_models, "count": len(final_models)}
 
 
+def _is_image_unsupported_error(status_code: int, err_lower: str) -> bool:
+    """Detect HTTP 400/404 responses indicating the endpoint/model does not accept image input."""
+    if status_code not in (400, 404):
+        return False
+    markers = (
+        "does not support image",
+        "not support image",
+        "no endpoints found that support image",
+        "image input is not supported",
+        "image_url",
+        "image input",
+        "media_type",
+        "invalid_image",
+        "vision is not",
+        "multimodal",
+    )
+    if any(m in err_lower for m in markers):
+        return True
+    if status_code == 400 and "image" in err_lower and (
+        "support" in err_lower or "invalid" in err_lower or "unknown" in err_lower or "unsupported" in err_lower
+    ):
+        return True
+    return False
+
+
 def send_chat_completion(
     provider: str,
     base_url: str,
@@ -490,6 +520,7 @@ def send_chat_completion(
     max_tokens: int = 4096,
     custom_protocol: str = "openai",
     image_attachment: dict[str, str] | None = None,
+    visual_legend: str = "",
     lang: str = "ru",
     reasoning_effort: str = "low",
     on_chunk: Any = None,
@@ -522,6 +553,14 @@ def send_chat_completion(
         }
 
     ctx = _create_ssl_context() if clean_base.startswith("https://") else None
+    has_initial_image = bool(isinstance(image_attachment, dict) and image_attachment.get("base64"))
+    active_image: dict[str, str] | None = image_attachment if has_initial_image else None
+    image_dropped = False
+    effective_sys_prompt = (
+        f"{system_prompt}\n\n{visual_legend}".strip()
+        if (active_image is not None and visual_legend)
+        else system_prompt
+    )
 
     if protocol == "anthropic":
         url = f"{clean_base}/messages"
@@ -532,7 +571,7 @@ def send_chat_completion(
             "anthropic-version": "2023-06-01",
             "User-Agent": f"OrcaAIAssistant/{PLUGIN_VERSION}",
         }
-        anth_messages = _sanitize_anthropic_messages(messages, image_attachment=image_attachment)
+        anth_messages = _sanitize_anthropic_messages(messages, image_attachment=active_image)
         model_lower = clean_model.lower()
         is_claude3 = model_lower.startswith("claude-3")
         req_max_tokens = int(max_tokens or 4096)
@@ -541,8 +580,8 @@ def send_chat_completion(
             "max_tokens": req_max_tokens,
             "messages": anth_messages,
         }
-        if system_prompt:
-            body["system"] = system_prompt
+        if effective_sys_prompt:
+            body["system"] = effective_sys_prompt
         if use_stream:
             body["stream"] = True
         if is_claude3:
@@ -573,17 +612,26 @@ def send_chat_completion(
             headers["HTTP-Referer"] = "https://orcaslicer.com"
             headers["X-Title"] = "Orca AI Assistant"
 
-        oai_messages = _build_openai_messages(messages, system_prompt, image_attachment=image_attachment)
+        oai_messages = _build_openai_messages(messages, effective_sys_prompt, image_attachment=active_image)
+        model_lower = clean_model.lower()
+        is_gemini = provider == "gemini" or "gemini" in model_lower
+        is_gpt5 = model_lower.startswith("gpt-5") or "/gpt-5" in model_lower
+        is_oseries = (
+            model_lower.startswith(("o1", "o3", "o4"))
+            or "/o1" in model_lower
+            or "/o3" in model_lower
+            or "/o4" in model_lower
+        )
+        tokens_key = "max_completion_tokens" if (provider == "openai" and (is_oseries or is_gpt5)) else "max_tokens"
         body = {
             "model": clean_model,
             "messages": oai_messages,
-            "max_tokens": int(max_tokens or 4096),
+            tokens_key: int(max_tokens or 4096),
         }
         if use_stream:
             body["stream"] = True
             body["stream_options"] = {"include_usage": True}
 
-        model_lower = clean_model.lower()
         no_temp_prefixes = ("o1", "o3", "o4", "gpt-5", "claude-", "deepseek-reasoner", "qwq")
         is_no_temp = (
             model_lower.startswith(no_temp_prefixes)
@@ -597,14 +645,6 @@ def send_chat_completion(
             body["temperature"] = float(temperature)
 
         # Reasoning effort: avoid sending "none"/"minimal" to OpenAI o-series models that reject it
-        is_gemini = provider == "gemini" or "gemini" in model_lower
-        is_gpt5 = model_lower.startswith("gpt-5") or "/gpt-5" in model_lower
-        is_oseries = (
-            model_lower.startswith(("o1", "o3", "o4"))
-            or "/o1" in model_lower
-            or "/o3" in model_lower
-            or "/o4" in model_lower
-        )
         if (is_gemini or is_gpt5) and clean_effort in ("none", "minimal", "low", "medium", "high"):
             body["reasoning_effort"] = clean_effort
         elif is_oseries and clean_effort in ("low", "medium", "high"):
@@ -834,10 +874,28 @@ def send_chat_completion(
             break
         except urllib.error.HTTPError as http_err:
             if cancel_token is not None and cancel_token.is_cancelled():
+                try:
+                    http_err.close()
+                except Exception:
+                    pass
                 return {"ok": False, "cancelled": True, "partial_reply": ""}
 
             err_text = _extract_http_error_text(http_err)
             err_lower = err_text.lower()
+
+            # Vision fallback FIRST (before parameter stripping) when model rejects image input on HTTP 400 or 404
+            if active_image is not None and not image_dropped and _is_image_unsupported_error(http_err.code, err_lower):
+                active_image = None
+                image_dropped = True
+                if protocol == "anthropic":
+                    body["messages"] = _sanitize_anthropic_messages(messages, image_attachment=None)
+                    if system_prompt:
+                        body["system"] = system_prompt
+                    else:
+                        body.pop("system", None)
+                else:
+                    body["messages"] = _build_openai_messages(messages, system_prompt, image_attachment=None)
+                continue
 
             # Multi-pass HTTP 400 compatibility retry (up to 4 passes)
             if http_err.code == 400 and http400_retries < _MAX_HTTP400_RETRIES:
@@ -873,17 +931,11 @@ def send_chat_completion(
                 ):
                     body.pop("thinking", None)
                     changed = True
-                if "reasoning_effort" in body and (
-                    "reasoning" in err_lower
-                    or "unknown" in err_lower
-                    or "unsupported" in err_lower
-                    or "invalid" in err_lower
-                    or "unrecognized" in err_lower
-                ):
-                    body.pop("reasoning_effort", None)
-                    changed = True
                 if "max_tokens" in body and "max_completion_tokens" in err_lower:
                     body["max_completion_tokens"] = body.pop("max_tokens")
+                    changed = True
+                if "reasoning_effort" in body and ("reasoning" in err_lower or "effort" in err_lower):
+                    body.pop("reasoning_effort", None)
                     changed = True
                 if "stream" in body and "stream" in err_lower and "stream_options" not in err_lower:
                     body.pop("stream", None)
@@ -1059,6 +1111,7 @@ def send_chat_completion(
         "reply": reply_text.strip(),
         "reasoning": reasoning_text.strip(),
         "model": clean_model,
+        "image_dropped": image_dropped,
         "usage": {
             "input_tokens": max(0, int(usage_in)),
             "output_tokens": max(0, int(usage_out)),

@@ -1549,10 +1549,10 @@ console.log("MARKDOWN_JS_OK");
         t.start()
         try:
             res = send_chat_completion(
-                provider="openai",
+                provider="openrouter",
                 base_url=f"http://127.0.0.1:{port}/v1",
                 api_key="sk-test",
-                model_id="gpt-5.2",
+                model_id="openai/gpt-5.2",
                 messages=[{"role": "user", "content": "hi"}],
                 system_prompt="sys",
                 reasoning_effort="low",
@@ -2529,14 +2529,15 @@ class TestBuiltInMCPServer(unittest.TestCase):
                 st, _, _ = self._http_call(port, "GET", "/mcp", headers=auth)
                 self.assertEqual(st, 405)
 
-                # 5. tools/list has all 11 tools & resources/list has 4 resources
+                # 5. tools/list has all 13 tools & resources/list has 4 resources
                 st, _, body = self._http_call(
                     port, "POST", "/mcp", body={"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, headers=auth
                 )
                 self.assertEqual(st, 200)
                 tools = {t["name"] for t in json.loads(body)["result"]["tools"]}
-                self.assertEqual(len(tools), 12)
+                self.assertEqual(len(tools), 13)
                 self.assertIn("render_plate_preview", tools)
+                self.assertIn("render_slice_preview", tools)
                 self.assertIn("apply_settings", tools)
                 self.assertIn("set_custom_gcode", tools)
                 self.assertIn("undo_last_apply", tools)
@@ -2747,6 +2748,204 @@ class TestBuiltInMCPServer(unittest.TestCase):
             finally:
                 ctrl.shutdown_mcp_server()
 
+    @unittest.skipUnless(HAS_NUMPY, "NumPy required for MCP slice preview test")
+    def test_mcp_render_slice_preview_and_process_global_server_handoff(self) -> None:
+        import base64
+        from orca_ai_assistant.mcp.server import OrcaMCPServer
+
+        env = FakeOrcaEnvironment()
+        with (
+            mock.patch("orca_ai_assistant.orca_bridge.presets.orca", env.orca),
+            mock.patch("orca_ai_assistant.orca_bridge.geometry.orca", env.orca),
+            mock.patch("orca_ai_assistant.controller.controller.orca", env.orca),
+            tempfile.TemporaryDirectory() as td,
+        ):
+            storage = StorageManager(storage_dir=td)
+            tok = storage.ensure_mcp_token()
+            storage.update_settings({"mcp_enabled": True, "mcp_require_auth": True})
+            ctrl = AssistantController(storage=storage)
+
+            gp = Path(td) / "cat_slice.gcode"
+            gp.write_text(
+                "; CONFIG_BLOCK_START\n; machine_end_gcode = M104 S0\n; CONFIG_BLOCK_END\n"
+                "M83\n; CHANGE_LAYER\n; Z_HEIGHT: 0.2\n; FEATURE: Support\nG0 X10 Y10 Z0.2\nG1 X20 Y10 E0.4 F3000\n"
+                "; FEATURE: Outer wall\nG0 X30 Y10 Z0.2\nG1 X50 Y10 E0.8 F5000\n",
+                encoding="utf-8",
+            )
+            ctrl._worker_on_gcode_exported(str(gp), auto_audit=False)
+
+            srv1 = OrcaMCPServer(ctrl, host="127.0.0.1", port=0)
+            self.assertTrue(srv1.start(), srv1.last_error)
+            port1 = srv1.actual_port
+            try:
+                auth = {"Authorization": f"Bearer {tok}"}
+                st, _, body = self._http_call(
+                    port1,
+                    "POST",
+                    "/mcp",
+                    body={
+                        "jsonrpc": "2.0",
+                        "id": 91,
+                        "method": "tools/call",
+                        "params": {"name": "render_slice_preview", "arguments": {"panel_size": 128}},
+                    },
+                    headers=auth,
+                )
+                self.assertEqual(st, 200)
+                rpc_res = json.loads(body)["result"]
+                self.assertFalse(rpc_res["isError"])
+                img_blocks = [c for c in rpc_res["content"] if c.get("type") == "image"]
+                self.assertEqual(len(img_blocks), 1)
+                self.assertEqual(img_blocks[0]["mimeType"], "image/png")
+                self.assertTrue(base64.b64decode(img_blocks[0]["data"]).startswith(b"\x89PNG\r\n\x1a\n"))
+
+                # Starting a second OrcaMCPServer on the same port must cleanly stop srv1 first
+                srv2 = OrcaMCPServer(ctrl, host="127.0.0.1", port=port1)
+                self.assertTrue(srv2.start(), srv2.last_error)
+                self.assertFalse(srv1.is_running)
+                self.assertTrue(srv2.is_running)
+                srv2.stop()
+            finally:
+                srv1.stop()
+
+    @unittest.skipUnless(HAS_NUMPY, "NumPy required for MCP security test")
+    def test_mcp_security_gcode_path_batch_limit_and_allow_force(self) -> None:
+        from orca_ai_assistant.mcp.server import OrcaMCPServer
+
+        env = FakeOrcaEnvironment()
+        with (
+            mock.patch("orca_ai_assistant.orca_bridge.presets.orca", env.orca),
+            mock.patch("orca_ai_assistant.orca_bridge.geometry.orca", env.orca),
+            mock.patch("orca_ai_assistant.controller.controller.orca", env.orca),
+            tempfile.TemporaryDirectory() as td,
+        ):
+            storage = StorageManager(storage_dir=td)
+            tok = storage.ensure_mcp_token()
+            storage.update_settings({
+                "mcp_enabled": True,
+                "mcp_require_auth": True,
+                "mcp_allow_write": True,
+                "mcp_allow_gcode_write": True,
+                "mcp_allow_force": False,
+            })
+            ctrl = AssistantController(storage=storage)
+            srv = OrcaMCPServer(ctrl, host="127.0.0.1", port=0)
+            self.assertTrue(srv.start(), srv.last_error)
+            port = srv.actual_port
+            try:
+                auth = {"Authorization": f"Bearer {tok}"}
+
+                # 1. UNC path and non-G-code extension rejected
+                st, _, body = self._http_call(
+                    port,
+                    "POST",
+                    "/mcp",
+                    body={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": "render_slice_preview", "arguments": {"gcode_path": r"\\evil-host\share\x.gcode"}},
+                    },
+                    headers=auth,
+                )
+                self.assertEqual(st, 200)
+                self.assertTrue(json.loads(body)["result"]["isError"])
+
+                txt_file = Path(td) / "test.txt"
+                txt_file.write_text("; dummy\n", encoding="utf-8")
+                st, _, body = self._http_call(
+                    port,
+                    "POST",
+                    "/mcp",
+                    body={
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {"name": "render_slice_preview", "arguments": {"gcode_path": str(txt_file)}},
+                    },
+                    headers=auth,
+                )
+                self.assertEqual(st, 200)
+                self.assertTrue(json.loads(body)["result"]["isError"])
+
+                # 2. JSON-RPC batch > 16 rejected with HTTP 400
+                big_batch = [{"jsonrpc": "2.0", "id": i, "method": "ping"} for i in range(17)]
+                st, _, _ = self._http_call(port, "POST", "/mcp", body=big_batch, headers=auth)
+                self.assertEqual(st, 400)
+
+                # 3. force=true blocked when mcp_allow_force=False
+                st, _, body = self._http_call(
+                    port,
+                    "POST",
+                    "/mcp",
+                    body={
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "apply_settings",
+                            "arguments": {"changes": [{"key": "wall_loops", "value": "4"}], "force": True},
+                        },
+                    },
+                    headers=auth,
+                )
+                self.assertTrue(json.loads(body)["result"]["isError"])
+
+                st, _, body = self._http_call(
+                    port,
+                    "POST",
+                    "/mcp",
+                    body={
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "set_custom_gcode",
+                            "arguments": {"key": "machine_end_gcode", "gcode": "", "force": True},
+                        },
+                    },
+                    headers=auth,
+                )
+                self.assertTrue(json.loads(body)["result"]["isError"])
+
+                # 4. Enabling mcp_allow_force permits force=True
+                storage.update_settings({"mcp_allow_force": True})
+                st, _, body = self._http_call(
+                    port,
+                    "POST",
+                    "/mcp",
+                    body={
+                        "jsonrpc": "2.0",
+                        "id": 5,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "apply_settings",
+                            "arguments": {"changes": [{"key": "wall_loops", "value": "4"}], "force": True},
+                        },
+                    },
+                    headers=auth,
+                )
+                self.assertFalse(json.loads(body)["result"]["isError"], body)
+
+                st, _, body = self._http_call(
+                    port,
+                    "POST",
+                    "/mcp",
+                    body={
+                        "jsonrpc": "2.0",
+                        "id": 6,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "set_custom_gcode",
+                            "arguments": {"key": "machine_end_gcode", "gcode": "G92 E0", "force": True},
+                        },
+                    },
+                    headers=auth,
+                )
+                self.assertFalse(json.loads(body)["result"]["isError"], body)
+            finally:
+                srv.stop()
+
 
 # ============================================================================
 # 7. Final Single-File Bundle Gates
@@ -2938,6 +3137,381 @@ print("DYNAMIC_SLICER_I18N_OK")
             proc = subprocess.run([sys.executable, "-B", "-c", script], capture_output=True, text=True, env=env_vars, check=False)
         self.assertEqual(proc.returncode, 0, f"stderr: {proc.stderr}\nstdout: {proc.stdout}")
         self.assertIn("DYNAMIC_SLICER_I18N_OK", proc.stdout)
+
+    def test_gcode_analyzer_top_config_block_and_organic_flow(self) -> None:
+        gcode = """\
+; generated by OrcaSlicer 2.5.3
+; estimated printing time (normal mode) = 1h 5m 10s
+; thumbnail begin 64x64 20
+; iVBORw0KGgoAAAANSUhEUgAAAA==
+; thumbnail end
+; CONFIG_BLOCK_START
+; machine_end_gcode = "M104 S0\\nG1 Z200 F600\\n"
+; use_volumetric_e = 0
+; filament_diameter = 1.75
+; CONFIG_BLOCK_END
+; EXECUTABLE_BLOCK_START
+M83
+M104 S220
+; CHANGE_LAYER
+; Z_HEIGHT: 0.20
+; LINE_WIDTH: 0.42
+; LAYER_HEIGHT: 0.20
+; FEATURE: Outer wall
+G1 X10 Y10 Z0.20 F6000
+G1 X12.5 Y10 E0.10
+G1 E-.6 F2100
+; CHANGE_LAYER
+; Z_HEIGHT: 0.40
+; FEATURE: Outer wall
+G1 X12.5 Y10 Z0.40 F6000
+G1 E0.6 F2100
+G1 X15.0 Y10 E0.10 F6000
+G1 X17.5 Y10 E0.10 F6000
+G1 E-.6 F2100
+; EXECUTABLE_BLOCK_END
+; machine_end_gcode
+G1 Z220 F600
+"""
+        res = summarize_gcode_text(gcode, "top_cfg.gcode", include_render_data=True)
+        self.assertTrue(res["ok"])
+        phys = res["physics"]
+        self.assertEqual(phys["total_retractions"], 2)
+        self.assertGreater(phys["peak_mvs_p99_mm3_s"], 0.0)
+        self.assertFalse(phys["use_volumetric_e"])
+        self.assertEqual(phys["filament_diameter_mm"], 1.75)
+        self.assertEqual(res["max_z"], 0.4)
+        # Ensure thumbnail base64 and config keys did not pollute header_comments
+        joined_head = "\n".join(res["header_comments"])
+        self.assertNotIn("iVBORw0KGgo", joined_head)
+        self.assertNotIn("machine_end_gcode =", joined_head)
+        rdata = res.get("_render_data")
+        self.assertIsNotNone(rdata)
+        self.assertEqual(len(rdata["plates"]), 1)
+
+    @unittest.skipUnless(HAS_NUMPY, "NumPy required for renderer tests")
+    def test_slice_renderer_views_arcs_seams_overhangs_and_back_orientation(self) -> None:
+        import base64
+        from orca_ai_assistant.orca_bridge.mesh_renderer import (
+            SUPPORTED_VIEWS,
+            render_meshes_orthographic_png,
+        )
+        from orca_ai_assistant.orca_bridge.slice_renderer import render_slice_preview
+
+        # 1. Verify mesh_renderer supports all 5 views including asymmetric 'back' vs 'front'
+        self.assertIn("back", SUPPORTED_VIEWS)
+        # Asymmetric L-shape box mesh so front and back projections mirror X properly
+        verts = geometry_mod.np.array([
+            [0, 0, 0], [30, 0, 0], [30, 10, 0], [0, 10, 0],
+            [0, 0, 20], [30, 0, 20], [30, 10, 20], [0, 10, 20],
+        ], dtype=float)
+        tris = geometry_mod.np.array([
+            [0, 2, 1], [0, 3, 2],
+            [4, 5, 6], [4, 6, 7],
+            [0, 1, 5], [0, 5, 4],
+            [2, 3, 7], [2, 7, 6],
+            [1, 2, 6], [1, 6, 5],
+            [3, 0, 4], [3, 4, 7],
+        ], dtype=int)
+        m_res = render_meshes_orthographic_png([[{"vertices": verts, "triangles": tris}]], views=["front", "back"], panel_size=128)
+        self.assertTrue(m_res["ok"])
+        self.assertEqual(m_res["views"], ["front", "back"])
+
+        # 2. Multi-plate .gcode.3mf + arcs + supports + seams
+        plate1_gcode = """\
+M83
+; CHANGE_LAYER
+; Z_HEIGHT: 0.2
+; FEATURE: Brim
+G0 X90 Y90 Z0.2 F9000
+G1 X110 Y90 E0.5 F3000
+; FEATURE: Support
+G0 X80 Y80 Z0.2
+G1 X85 Y85 E0.2 F4000
+; CHANGE_LAYER
+; Z_HEIGHT: 0.4
+; FEATURE: Support interface
+G0 X80 Y80 Z0.4
+G1 X85 Y85 E0.2 F3000
+; FEATURE: Outer wall
+G0 X100 Y90 Z0.4
+G2 X100 Y90 I-10 J0 E1.2 F5000
+; FEATURE: Overhang wall
+G1 X105 Y95 E0.3 F1800
+"""
+        plate2_gcode = """\
+M83
+; CHANGE_LAYER
+; Z_HEIGHT: 0.2
+; FEATURE: Outer wall
+G0 X50 Y50 Z0.2
+G1 X60 Y50 E0.4 F4000
+"""
+        with tempfile.TemporaryDirectory() as td:
+            p3mf = Path(td) / "multi.gcode.3mf"
+            with zipfile.ZipFile(p3mf, "w") as zf:
+                zf.writestr("Metadata/plate_1.gcode", plate1_gcode)
+                zf.writestr("Metadata/plate_2.gcode", plate2_gcode)
+            summary = summarize_gcode_file(p3mf, include_render_data=True)
+            self.assertTrue(summary["ok"])
+            rdata = summary["_render_data"]
+            self.assertEqual(len(rdata["plates"]), 2)
+
+            rendered = render_slice_preview(rdata, plate_index=0, views=["front", "side", "back", "bottom"], panel_size=128)
+            self.assertTrue(rendered["ok"], rendered.get("error"))
+            self.assertEqual(rendered["views"], ["front", "side", "back", "bottom"])
+            self.assertGreater(rendered["segment_count"], 5)
+            self.assertGreaterEqual(rendered["seam_count"], 1)
+            raw_png = base64.b64decode(rendered["png_b64"])
+            self.assertTrue(raw_png.startswith(b"\x89PNG\r\n\x1a\n"))
+
+            rendered_p2 = render_slice_preview(rdata, plate_index=1, views=["top"], panel_size=128)
+            self.assertTrue(rendered_p2["ok"])
+            self.assertEqual(rendered_p2["plate_index"], 1)
+
+    def test_vision_fallback_strips_image_and_legend_first_on_400_and_404(self) -> None:
+        import base64
+        import io
+        import urllib.error
+        sample_img = {"base64": base64.b64encode(b"fake_png_bytes").decode("ascii"), "mime": "image/png"}
+        legend = "[VISUAL LEGEND: orange=walls]"
+
+        # Case 1: Anthropic HTTP 400 rejecting image must drop image + visual_legend BEFORE touching output_config
+        anth_calls: list[dict[str, Any]] = []
+
+        def fake_anth_urlopen(req, timeout=None, context=None):
+            payload = json.loads(req.data.decode("utf-8"))
+            anth_calls.append(payload)
+            if len(anth_calls) == 1:
+                raise urllib.error.HTTPError(
+                    req.full_url,
+                    400,
+                    "Bad Request",
+                    {},
+                    io.BytesIO(b'{"error":{"message":"This model does not support image input"}}'),
+                )
+            resp_obj = {"content": [{"type": "text", "text": "Text fallback reply"}], "usage": {"input_tokens": 10, "output_tokens": 5}}
+            mock_resp = mock.MagicMock()
+            mock_resp.headers = {"Content-Type": "application/json"}
+            mock_resp.read.return_value = json.dumps(resp_obj).encode("utf-8")
+            return mock_resp
+
+        with mock.patch("orca_ai_assistant.providers.client.urllib.request.urlopen", side_effect=fake_anth_urlopen):
+            res = send_chat_completion(
+                provider="anthropic",
+                base_url="https://api.anthropic.com/v1",
+                api_key="sk-test",
+                model_id="claude-opus-5-5",
+                messages=[{"role": "user", "content": "Analyze"}],
+                system_prompt="BASE SYS",
+                image_attachment=sample_img,
+                visual_legend=legend,
+                reasoning_effort="low",
+            )
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res["image_dropped"])
+        self.assertEqual(len(anth_calls), 2)
+        self.assertIn("VISUAL LEGEND", anth_calls[0]["system"])
+        self.assertNotIn("VISUAL LEGEND", anth_calls[1]["system"])
+        self.assertIn("output_config", anth_calls[1])
+        self.assertIsInstance(anth_calls[1]["messages"][0]["content"], str)
+
+        # Case 2: OpenRouter HTTP 404 ("No endpoints found that support image input")
+        or_calls: list[dict[str, Any]] = []
+
+        def fake_or_urlopen(req, timeout=None, context=None):
+            payload = json.loads(req.data.decode("utf-8"))
+            or_calls.append(payload)
+            if len(or_calls) == 1:
+                raise urllib.error.HTTPError(
+                    req.full_url,
+                    404,
+                    "Not Found",
+                    {},
+                    io.BytesIO(b'{"error":{"message":"No endpoints found that support image input"}}'),
+                )
+            resp_obj = {"choices": [{"message": {"content": "OpenRouter text fallback"}}], "usage": {"prompt_tokens": 8, "completion_tokens": 4}}
+            mock_resp = mock.MagicMock()
+            mock_resp.headers = {"Content-Type": "application/json"}
+            mock_resp.read.return_value = json.dumps(resp_obj).encode("utf-8")
+            return mock_resp
+
+        with mock.patch("orca_ai_assistant.providers.client.urllib.request.urlopen", side_effect=fake_or_urlopen):
+            res2 = send_chat_completion(
+                provider="openrouter",
+                base_url="https://openrouter.ai/api/v1",
+                api_key="sk-or-test",
+                model_id="deepseek/deepseek-chat",
+                messages=[{"role": "user", "content": "Analyze"}],
+                system_prompt="BASE SYS",
+                image_attachment=sample_img,
+                visual_legend=legend,
+            )
+        self.assertTrue(res2["ok"], res2)
+        self.assertTrue(res2["image_dropped"])
+        self.assertEqual(len(or_calls), 2)
+        sys_msg_retry = or_calls[1]["messages"][0]["content"]
+        self.assertNotIn("VISUAL LEGEND", sys_msg_retry)
+        user_msg_retry = or_calls[1]["messages"][1]["content"]
+        self.assertIsInstance(user_msg_retry, str)
+
+    def test_ams_multicolor_filament_end_gcode_does_not_truncate_metrics(self) -> None:
+        gcode = """\
+M83
+; CHANGE_LAYER
+; Z_HEIGHT: 0.20
+; LINE_WIDTH: 0.42
+; LAYER_HEIGHT: 0.20
+; FEATURE: Outer wall
+G0 X10 Y10 Z0.20 F6000
+G1 X30 Y10 E0.6 F4000
+G1 E-0.8 F2100
+; filament end gcode
+G1 E-5 F1200
+T1
+; CHANGE_LAYER
+; Z_HEIGHT: 0.40
+; LINE_WIDTH: 0.42
+; LAYER_HEIGHT: 0.20
+; FEATURE: Outer wall
+G0 X10 Y10 Z0.40 F6000
+G1 X30 Y10 E0.6 F5400
+G1 E-0.8 F2100
+G1 X50 Y10 E0.6 F5400
+G1 E-0.8 F2100
+"""
+        res = summarize_gcode_text(gcode, "ams_multi.gcode", include_render_data=True)
+        self.assertTrue(res["ok"])
+        phys = res["physics"]
+        # 1 retraction before T1 filament change + 2 retractions after T1 (G1 E-5 merges into the first retract sequence)
+        self.assertEqual(phys["total_retractions"], 3)
+        self.assertAlmostEqual(res["max_z"], 0.4, places=2)
+        self.assertGreater(phys["peak_mvs_p99_mm3_s"], 0.0)
+        plates = res["_render_data"]["plates"]
+        self.assertEqual(len(plates), 1)
+        self.assertGreaterEqual(len(plates[0]["segments"]), 3)
+
+    def test_3mf_natural_plate_sorting_plate2_before_plate10(self) -> None:
+        p2 = "M83\n; CHANGE_LAYER\n; Z_HEIGHT: 0.2\n; FEATURE: Outer wall\nG1 X10 Y10 Z0.2 E0.3 F3000\n"
+        p10 = "M83\n; CHANGE_LAYER\n; Z_HEIGHT: 0.4\n; FEATURE: Outer wall\nG1 X40 Y40 Z0.4 E0.3 F3000\n"
+        with tempfile.TemporaryDirectory() as td:
+            p3mf = Path(td) / "ten_plates.gcode.3mf"
+            with zipfile.ZipFile(p3mf, "w") as zf:
+                zf.writestr("Metadata/plate_10.gcode", p10)
+                zf.writestr("Metadata/plate_2.gcode", p2)
+                zf.writestr("Metadata/plate_1.gcode", p2)
+            res = summarize_gcode_file(p3mf, include_render_data=True)
+            self.assertTrue(res["ok"], res.get("error"))
+            self.assertEqual(
+                res["embedded_gcode_files"],
+                ["Metadata/plate_1.gcode", "Metadata/plate_2.gcode", "Metadata/plate_10.gcode"],
+            )
+
+    @unittest.skipUnless(HAS_NUMPY, "NumPy required for Z-bucket renderer test")
+    def test_z_bucket_tall_layers_preserve_upper_walls_without_gaps(self) -> None:
+        import base64
+        from orca_ai_assistant.orca_bridge.slice_renderer import render_slice_preview
+
+        lines = ["M83"]
+        for i in range(600):
+            z = round((i + 1) * 0.2, 2)
+            lines.append("; CHANGE_LAYER")
+            lines.append(f"; Z_HEIGHT: {z}")
+            lines.append("; FEATURE: Outer wall")
+            lines.append(f"G0 X10 Y10 Z{z} F9000")
+            lines.append("G1 X40 Y10 E1.0 F4000")
+            # Middle band 100..450 has dense overhangs that used to exhaust non-critical stride budget
+            if 100 <= i <= 450:
+                lines.append("; FEATURE: Overhang wall")
+                lines.append("G1 X40 Y40 E0.8 F2000")
+        res = summarize_gcode_text("\n".join(lines), "tall_600.gcode", include_render_data=True)
+        self.assertTrue(res["ok"])
+        rdata = res["_render_data"]
+        plate0 = rdata["plates"][0]
+        self.assertEqual(plate0["layer_count"], 600)
+        self.assertGreaterEqual(plate0["kept_layers"], 250)
+        # Upper ear/head Z > 100mm (layers 500..600) must still have frequent Z samples (< 1.0mm gaps)
+        segs = plate0["segments"]
+        upper_z = sorted({float(s[2]) for s in segs if float(s[2]) >= 100.0})
+        self.assertGreater(len(upper_z), 30)
+        max_gap = max(upper_z[k + 1] - upper_z[k] for k in range(len(upper_z) - 1))
+        self.assertLess(max_gap, 1.0)
+
+        rendered = render_slice_preview(rdata, plate_index=0, views=["front", "side"], panel_size=240)
+        self.assertTrue(rendered["ok"], rendered.get("error"))
+        self.assertTrue(base64.b64decode(rendered["png_b64"]).startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_openai_max_completion_tokens_preserves_reasoning_effort(self) -> None:
+        import io
+        import urllib.error
+
+        # 1. Direct OpenAI + gpt-5.2 sends max_completion_tokens upfront without losing reasoning_effort
+        direct_calls: list[dict[str, Any]] = []
+
+        def fake_direct_urlopen(req, timeout=None, context=None):
+            direct_calls.append(json.loads(req.data.decode("utf-8")))
+            mock_resp = mock.MagicMock()
+            mock_resp.headers = {"Content-Type": "application/json"}
+            mock_resp.read.return_value = json.dumps({
+                "choices": [{"message": {"content": "Direct reply"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+            }).encode("utf-8")
+            return mock_resp
+
+        with mock.patch("orca_ai_assistant.providers.client.urllib.request.urlopen", side_effect=fake_direct_urlopen):
+            res_direct = send_chat_completion(
+                provider="openai",
+                base_url="https://api.openai.com/v1",
+                api_key="sk-test",
+                model_id="gpt-5.2",
+                messages=[{"role": "user", "content": "Hi"}],
+                system_prompt="Sys",
+                reasoning_effort="medium",
+            )
+        self.assertTrue(res_direct["ok"])
+        self.assertIn("max_completion_tokens", direct_calls[0])
+        self.assertNotIn("max_tokens", direct_calls[0])
+        self.assertEqual(direct_calls[0].get("reasoning_effort"), "medium")
+
+        # 2. Custom proxy sending max_tokens on o3 receives 400 Unsupported max_tokens -> renames without dropping reasoning_effort
+        retry_calls: list[dict[str, Any]] = []
+
+        def fake_retry_urlopen(req, timeout=None, context=None):
+            payload = json.loads(req.data.decode("utf-8"))
+            retry_calls.append(payload)
+            if len(retry_calls) == 1:
+                raise urllib.error.HTTPError(
+                    req.full_url,
+                    400,
+                    "Bad Request",
+                    {},
+                    io.BytesIO(
+                        b'{"error":{"message":"Unsupported parameter: \'max_tokens\' is not supported with this model. Use \'max_completion_tokens\' instead."}}'
+                    ),
+                )
+            mock_resp = mock.MagicMock()
+            mock_resp.headers = {"Content-Type": "application/json"}
+            mock_resp.read.return_value = json.dumps({
+                "choices": [{"message": {"content": "Retry reply"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+            }).encode("utf-8")
+            return mock_resp
+
+        with mock.patch("orca_ai_assistant.providers.client.urllib.request.urlopen", side_effect=fake_retry_urlopen):
+            res_retry = send_chat_completion(
+                provider="custom",
+                base_url="https://proxy.example/v1",
+                api_key="sk-test",
+                model_id="o3",
+                messages=[{"role": "user", "content": "Hi"}],
+                system_prompt="Sys",
+                reasoning_effort="high",
+            )
+        self.assertTrue(res_retry["ok"], res_retry)
+        self.assertEqual(len(retry_calls), 2)
+        self.assertNotIn("max_tokens", retry_calls[1])
+        self.assertIn("max_completion_tokens", retry_calls[1])
+        self.assertEqual(retry_calls[1].get("reasoning_effort"), "high")
 
 
 if __name__ == "__main__":

@@ -38,11 +38,16 @@ from orca_ai_assistant.orca_bridge.gcode_analyzer import (
     summarize_gcode_text,
 )
 from orca_ai_assistant.orca_bridge.geometry import inspect_plate_geometry
+from orca_ai_assistant.orca_bridge.mesh_renderer import capture_and_render_plate_preview
 from orca_ai_assistant.orca_bridge.preflight import run_preflight_checks
 from orca_ai_assistant.orca_bridge.presets import (
     apply_settings_to_orcaslicer,
     capture_full_preset_snapshot,
     inspect_slicer_presets,
+)
+from orca_ai_assistant.orca_bridge.slice_renderer import (
+    render_slice_preview,
+    render_slice_preview_from_file,
 )
 from orca_ai_assistant.orca_bridge.prompts import (
     DEFECT_CATALOG,
@@ -198,6 +203,10 @@ class AssistantController:
         self._last_slice: dict[str, Any] | None = None
         self._baseline_slice: dict[str, Any] | None = None
         self._slice_delta: dict[str, Any] | None = None
+        self._last_gcode_path: str = ""
+        self._last_slice_ts: float = 0.0
+        self._last_slice_render_data: dict[str, Any] | None = None
+        self._text_only_models: set[str] = set()
 
         self._snapshot_stale: bool = True
         self._last_snapshot_ts: float = 0.0
@@ -654,6 +663,9 @@ class AssistantController:
                 self._last_slice = None
                 self._baseline_slice = None
                 self._slice_delta = None
+                self._last_gcode_path = ""
+                self._last_slice_ts = 0.0
+                self._last_slice_render_data = None
             self._maybe_refresh_on_lifecycle(include_geometry=True, include_presets=True)
             return
 
@@ -714,13 +726,14 @@ class AssistantController:
     def _worker_on_gcode_exported(self, gcode_path: str, auto_audit: bool = False) -> None:
         lang = self.storage.get_lang()
         try:
-            summary = summarize_gcode_file(gcode_path)
+            summary = summarize_gcode_file(gcode_path, include_render_data=True)
         except Exception:
             return
 
         if not isinstance(summary, dict) or summary.get("error"):
             return
 
+        render_data = summary.pop("_render_data", None)
         with self._lock:
             baseline = self._baseline_slice
             plate = self._last_plate_snapshot
@@ -728,6 +741,9 @@ class AssistantController:
             delta = compute_slice_delta(baseline, summary) if baseline else None
             self._last_slice = summary
             self._slice_delta = delta
+            self._last_gcode_path = str(gcode_path)
+            self._last_slice_ts = time.time()
+            self._last_slice_render_data = render_data
 
         try:
             preflight = run_preflight_checks(plate, presets, last_slice=summary, lang=lang)
@@ -762,6 +778,48 @@ class AssistantController:
                 preflight,
                 req_id,
             )
+
+    def render_last_slice_preview(
+        self,
+        *,
+        views: tuple[str, ...] | list[str] = ("front", "side", "back", "bottom"),
+        panel_size: int = 240,
+        plate_index: int = 0,
+        include_seams: bool = True,
+        lang: str | None = None,
+    ) -> dict[str, Any]:
+        """Render the cached last slice exterior toolpaths (no second 100 MB disk pass)."""
+        l = norm_lang(lang or self.storage.get_lang())
+        with self._lock:
+            rdata = self._last_slice_render_data
+            gpath = self._last_gcode_path
+            last_slice = self._last_slice
+            slice_ts = self._last_slice_ts
+
+        rendered = render_slice_preview(
+            rdata,
+            plate_index=plate_index,
+            views=views,
+            panel_size=panel_size,
+            include_seams=include_seams,
+            lang=l,
+        )
+        if not rendered.get("ok") and gpath and Path(gpath).is_file():
+            rendered = render_slice_preview_from_file(
+                gpath,
+                plate_index=plate_index,
+                views=views,
+                panel_size=panel_size,
+                include_seams=include_seams,
+                lang=l,
+            )
+        if rendered.get("ok"):
+            if last_slice and last_slice.get("filename"):
+                rendered["gcode_filename"] = last_slice["filename"]
+            elif gpath:
+                rendered["gcode_filename"] = Path(gpath).name
+            rendered["gcode_age_sec"] = round(max(0.0, time.time() - slice_ts), 1) if slice_ts > 0.0 else 0.0
+        return rendered
 
     def push_native_notification(
         self,
@@ -1578,6 +1636,8 @@ class AssistantController:
         )
         reasoning_effort = str(data.get("reasoning_effort") or settings.get("reasoning_effort") or "low")
         image_att = data.get("image") if isinstance(data.get("image"), dict) else None
+        attach_preview = bool(data.get("attach_preview", settings.get("attach_visual_preview", False)))
+        visual_legend = ""
 
         settings = self.storage.update_settings({
             "provider": provider,
@@ -1596,6 +1656,40 @@ class AssistantController:
         cancel_token = self._register_request(request_id, target_chat_id)
 
         try:
+            model_key = f"{provider}::{model_id}"
+            if image_att is None and attach_preview and model_key not in self._text_only_models:
+                with self._lock:
+                    has_cached_slice = bool(self._last_slice_render_data or self._last_gcode_path)
+                if has_cached_slice:
+                    s_prev = self.render_last_slice_preview(panel_size=240, lang=lang)
+                    if s_prev.get("ok") and s_prev.get("png_b64"):
+                        image_att = {
+                            "base64": str(s_prev["png_b64"]),
+                            "mime": "image/png",
+                            "name": "slice_preview.png",
+                        }
+                        age_s = s_prev.get("gcode_age_sec", 0.0)
+                        visual_legend = tr(
+                            lang,
+                            f"[Визуальное превью нарезки (возраст {age_s}с): виды {', '.join(s_prev.get('views') or [])}. Цвета: оранжевый = внешние стенки/поверхности, ярко-зелёный = поддержки, тёмно-зелёный = связующий слой поддержек, синий = нависания/мосты, голубой = кайма/юбка, белые точки = швы.]",
+                            f"[Візуальне прев'ю нарізки (вік {age_s}с): види {', '.join(s_prev.get('views') or [])}. Кольори: помаранчевий = зовнішні стінки/поверхні, яскраво-зелений = підтримки, темно-зелений = інтерфейс підтримок, синій = нависання/мости, блакитний = облямівка/спідниця, білі точки = шви.]",
+                            f"[Visual Slice Preview (age {age_s}s): views {', '.join(s_prev.get('views') or [])}. Colors: orange = outer walls/surfaces, bright green = supports, dark green = support interface, blue = overhang wall/bridge, cyan = brim/skirt, white dots = seams.]",
+                        )
+                if image_att is None and plate.get("has_model"):
+                    m_prev = capture_and_render_plate_preview(views=("front", "side", "bottom"), panel_size=240, lang=lang)
+                    if m_prev.get("ok") and m_prev.get("png_b64"):
+                        image_att = {
+                            "base64": str(m_prev["png_b64"]),
+                            "mime": "image/png",
+                            "name": "plate_preview.png",
+                        }
+                        visual_legend = tr(
+                            lang,
+                            "[Визуальное 3D-превью модели (до нарезки): виды FRONT/SIDE/BOTTOM. Цвета: бирюзовый = контакт первого слоя со столом, красный = нависания >45°, янтарный = критические нависания >60°, зелёный = плоский верх.]",
+                            "[Візуальне 3D-прев'ю моделі (до нарізання): види FRONT/SIDE/BOTTOM. Кольори: бірюзовий = контакт першого шару зі столом, червоний = нависання >45°, бурштиновий = критичні нависання >60°, зелений = плоский верх.]",
+                            "[Visual 3D Mesh Preview (unsliced): FRONT/SIDE/BOTTOM views. Colors: cyan = 1st-layer bed contact, red = overhangs >45 deg, amber = critical overhangs >60 deg, green = flat tops.]",
+                        )
+
             user_extra: dict[str, Any] = {}
             if image_att:
                 user_extra["has_image"] = True
@@ -1684,12 +1778,26 @@ class AssistantController:
                 max_tokens=int(settings.get("max_tokens", 4096)),
                 custom_protocol=str(settings.get("custom_protocol") or "openai"),
                 image_attachment=image_att,
+                visual_legend=visual_legend,
                 lang=lang,
                 reasoning_effort=reasoning_effort,
                 on_chunk=_on_chunk,
                 on_thinking=_on_thinking,
                 cancel_token=cancel_token,
             )
+
+            if resp.get("image_dropped"):
+                with self._lock:
+                    self._text_only_models.add(f"{provider}::{model_id}")
+                self.emit({
+                    "type": "toast",
+                    "text": tr(
+                        lang,
+                        f"Модель {model_id} не поддерживает изображения — запрос выполнен без визуального превью.",
+                        f"Модель {model_id} не підтримує зображення — запит виконано без візуального прев'ю.",
+                        f"Model {model_id} does not support image input — sent without visual preview.",
+                    ),
+                })
 
             if resp.get("ok"):
                 reply_text = str(resp.get("reply") or "")
@@ -2256,11 +2364,16 @@ class AssistantController:
         preflight: dict[str, Any],
     ) -> None:
         lang = self.storage.get_lang()
-        summary = summarize_gcode_text(gcode_text, filename)
+        summary = summarize_gcode_text(gcode_text, filename, include_render_data=True)
+        render_data = summary.pop("_render_data", None) if isinstance(summary, dict) else None
         with self._lock:
             delta = compute_slice_delta(self._baseline_slice, summary) if self._baseline_slice else None
             self._last_slice = summary
             self._slice_delta = delta
+            if render_data is not None:
+                self._last_gcode_path = ""
+                self._last_slice_ts = time.time()
+                self._last_slice_render_data = render_data
         req_id = str(data.get("request_id") or f"req_{int(time.time() * 1000)}")
         prompt = self._format_slice_audit_prompt(summary, delta, lang)
         chat_data = dict(data)
@@ -2278,11 +2391,16 @@ class AssistantController:
         preflight: dict[str, Any],
     ) -> None:
         lang = self.storage.get_lang()
-        summary = summarize_gcode_file(gcode_path)
+        summary = summarize_gcode_file(gcode_path, include_render_data=True)
+        render_data = summary.pop("_render_data", None) if isinstance(summary, dict) else None
         with self._lock:
             delta = compute_slice_delta(self._baseline_slice, summary) if self._baseline_slice else None
             self._last_slice = summary
             self._slice_delta = delta
+            if render_data is not None:
+                self._last_gcode_path = str(gcode_path)
+                self._last_slice_ts = time.time()
+                self._last_slice_render_data = render_data
         req_id = str(data.get("request_id") or f"req_{int(time.time() * 1000)}")
         prompt = self._format_slice_audit_prompt(summary, delta, lang)
         chat_data = dict(data)

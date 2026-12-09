@@ -37,6 +37,10 @@ from .mesh_renderer import (
     capture_and_render_plate_preview,
     render_meshes_orthographic_png,
 )
+from .slice_renderer import (
+    render_slice_preview,
+    render_slice_preview_from_file,
+)
 from .preflight import run_preflight_checks
 from .presets import (
     apply_settings_to_orcaslicer,
@@ -88,6 +92,8 @@ __all__ = [
     "inspect_plate_geometry",
     "render_meshes_orthographic_png",
     "capture_and_render_plate_preview",
+    "render_slice_preview",
+    "render_slice_preview_from_file",
     # preflight
     "run_preflight_checks",
     # gcode_analyzer

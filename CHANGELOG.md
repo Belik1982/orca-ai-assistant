@@ -1,5 +1,18 @@
 # Changelog
 
+## [3.3.0] - 2026-12-09
+### Added
+- **Pure-NumPy Sliced G-code & Support PNG Renderer (`slice_renderer.py`, MCP `render_slice_preview`, `back` view)**: Zero-dependency orthographic Z-buffered renderer (`front`, `side`, `back`, `bottom`, `top` views across both `slice_renderer.py` and `mesh_renderer.py`) visualizing exterior walls (orange), tree/normal supports (green), support interfaces (dark green), overhangs/bridges (blue), brim/skirt/prime tower (cyan), and seams (white), with 540 uniform Z-buckets, deterministic Z-buffer max-depth masking, PrusaSlicer feature mapping, and a single-entry file parse cache.
+- **Visual Preview Attachment in Built-in AI Chat (`attach_visual_preview` / `chkAttachPreview`)**: Optional quick toggle (default off) attaches an `image/png` orthographic preview (sliced toolpath/supports if sliced, else live 3D plate meshes) with a localized visual legend and automatic HTTP 400/404 vision fallback that strips image + legend first and caches text-only models per session.
+- **Lazy MCP Auto-Start & Reload Hardening (`__init__.py`, `mcp/server.py`)**: Starts the local MCP server in the background on OrcaSlicer startup when `mcp_enabled=True`, with Windows `SO_EXCLUSIVEADDRUSE`, process-global socket handoff, module-reload watchdog, and fast socket wakeup on restart.
+
+### Fixed
+- **Top `CONFIG_BLOCK` & AMS Multicolor G-code Parsing (`gcode_analyzer.py`)**: Prevented top-of-file `; machine_end_gcode = ...` comments from tripping `in_end_gcode`, removed `; filament end gcode` so AMS filament swaps never truncate retraction/MVS/render metrics mid-print, added natural numeric `.gcode.3mf` plate sorting (`plate_2` before `plate_10`), and reduced peak render-capture memory (~37 MB via compact typed `array` buffers).
+- **OpenAI Reasoning Compatibility & Socket Cleanup (`providers/client.py`)**: Sends `max_completion_tokens` upfront for `openai` `o1`/`o3`/`o4`/`gpt-5`, preserves `reasoning_effort` when retrying `max_tokens -> max_completion_tokens` HTTP 400 errors, and closes `HTTPError` objects cleanly.
+
+### Security
+- **MCP Hardening (`mcp/server.py`, `constants.py`, `storage.py`)**: Rejects UNC/device paths and non-G-code extensions in `render_slice_preview(gcode_path=...)`, enforces 250 MB raw / 400 MB uncompressed ZIP caps, adds user-controlled `mcp_allow_force` toggle (default `False` so LLM clients cannot self-authorize `force=true`), adds 30 s handler socket timeout, caps JSON-RPC batches at 16, and serializes tool execution with `_dispatch_lock`.
+
 ## [3.2.2] - 2026-12-06
 ### Added
 - **Dynamic OrcaSlicer Language Sync (`follow_slicer_language`, `StorageManager.sync_slicer_language()`)**: Automatically follows OrcaSlicer's UI language (`orca.host.app_info()["language"]`), with a **`🌐 Auto (OrcaSlicer language)`** option in all language selectors (Tab, Dock, Settings) alongside manual `RU / UA / EN` overrides.

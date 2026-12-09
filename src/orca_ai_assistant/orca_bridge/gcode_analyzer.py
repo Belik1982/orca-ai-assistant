@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from array import array
 import collections
 import io
 import math
@@ -11,6 +12,9 @@ from pathlib import Path
 from typing import Any, Iterable
 
 _PLATE_BOUNDARY_SENTINEL = "__ORCA_PLATE_BOUNDARY__"
+_MAX_GCODE_FILE_BYTES = 250 * 1024 * 1024  # 250 MB
+_MAX_ZIP_UNCOMPRESSED_BYTES = 400 * 1024 * 1024  # 400 MB
+_RE_PLATE_NUM = re.compile(r"(\d+)")
 
 _RE_DURATION_PART = re.compile(r"(\d+)\s*([dhms])", re.IGNORECASE)
 _RE_NOZZLE_TEMP = re.compile(r"\bS(\d+(?:\.\d+)?)\b", re.IGNORECASE)
@@ -42,11 +46,375 @@ _RE_TOWER_G = re.compile(
 _RE_TOTAL_LAYERS = re.compile(r";\s*total layer number\s*[:=]\s*(\d+)", re.IGNORECASE)
 _RE_MAX_Z_COMMENT = re.compile(r";\s*(?:Z_HEIGHT|max_z_height)\s*[:=]\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
 _RE_END_GCODE_MARKER = re.compile(
-    r";\s*(?:EXECUTABLE_BLOCK_END|machine_end_gcode|filament end gcode|={3,}.*end gcode)",
+    r";\s*(?:EXECUTABLE_BLOCK_END|machine_end_gcode|={3,}.*end gcode)",
     re.IGNORECASE,
 )
 _RE_FILAMENT_CHANGES_COMMENT = re.compile(r";\s*total filament change\s*[:=]\s*(\d+)", re.IGNORECASE)
 _RE_TOOL_CMD = re.compile(r"^T(\d+)\b")
+
+_EXTERIOR_FEATURE_CODES: dict[str, int] = {
+    "outer wall": 1,
+    "external perimeter": 1,
+    "top surface": 1,
+    "bottom surface": 1,
+    "ironing": 1,
+    "support": 2,
+    "support transition": 2,
+    "support material": 2,
+    "support interface": 3,
+    "support material interface": 3,
+    "overhang wall": 4,
+    "overhang perimeter": 4,
+    "bridge": 4,
+    "bridge infill": 4,
+    "internal bridge": 4,
+    "brim": 5,
+    "skirt": 5,
+    "skirt/brim": 5,
+    "prime tower": 5,
+    "wipe tower": 5,
+}
+
+
+def _natural_plate_sort_key(name: str) -> tuple[int, str]:
+    m = re.search(r"plate_(\d+)", name, re.IGNORECASE)
+    if m:
+        return (int(m.group(1)), name.lower())
+    nums = _RE_PLATE_NUM.findall(name)
+    if nums:
+        return (int(nums[-1]), name.lower())
+    return (10**9, name.lower())
+
+
+def _subdivide_arc(
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    z0: float,
+    z1: float,
+    i_off: float,
+    j_off: float,
+    *,
+    cw: bool,
+    steps: int = 6,
+) -> list[tuple[float, float, float, float, float, float]]:
+    """Approximate a G2 (CW) / G3 (CCW) arc into short linear 3D chord segments."""
+    r = math.hypot(i_off, j_off)
+    if r < 1e-5:
+        return [(x0, y0, z0, x1, y1, z1)]
+    cx = x0 + i_off
+    cy = y0 + j_off
+    a0 = math.atan2(y0 - cy, x0 - cx)
+    a1 = math.atan2(y1 - cy, x1 - cx)
+    da = a1 - a0
+    if cw:
+        if da >= -1e-6:
+            da -= 2.0 * math.pi
+    else:
+        if da <= 1e-6:
+            da += 2.0 * math.pi
+    n_steps = max(4, min(12, steps if abs(da) < math.pi else 10))
+    segs: list[tuple[float, float, float, float, float, float]] = []
+    px, py, pz = x0, y0, z0
+    for s_idx in range(1, n_steps):
+        frac = s_idx / n_steps
+        ang = a0 + da * frac
+        nx = cx + r * math.cos(ang)
+        ny = cy + r * math.sin(ang)
+        nz = z0 + (z1 - z0) * frac
+        segs.append((px, py, pz, nx, ny, nz))
+        px, py, pz = nx, ny, nz
+    segs.append((px, py, pz, x1, y1, z1))
+    return segs
+
+
+def _new_render_layer(z_val: float | None = None) -> dict[str, Any]:
+    return {
+        "coords": array("f"),
+        "codes": array("B"),
+        "seams": array("f"),
+        "z": z_val,
+        "has_critical": False,
+    }
+
+
+def _select_balanced_indices(codes: array, budget: int) -> list[int]:
+    """Select up to `budget` indices while protecting half for walls/supports and half for criticals."""
+    n = len(codes)
+    if n <= budget:
+        return list(range(n))
+    crit_idx = [i for i, c in enumerate(codes) if c in (3, 4)]
+    other_idx = [i for i, c in enumerate(codes) if c not in (3, 4)]
+
+    if not other_idx:
+        step = max(2, math.ceil(len(crit_idx) / budget))
+        return crit_idx[::step][:budget]
+
+    if not crit_idx:
+        step = max(2, math.ceil(len(other_idx) / budget))
+        return other_idx[::step][:budget]
+
+    crit_cap = max(1, budget // 2)
+    if len(crit_idx) > crit_cap:
+        c_step = max(2, math.ceil(len(crit_idx) / crit_cap))
+        kept_crit = crit_idx[::c_step][:crit_cap]
+    else:
+        kept_crit = crit_idx
+
+    other_budget = max(1, budget - len(kept_crit))
+    if len(other_idx) > other_budget:
+        o_step = max(2, math.ceil(len(other_idx) / other_budget))
+        kept_other = other_idx[::o_step][:other_budget]
+    else:
+        kept_other = other_idx
+
+    return sorted(kept_crit + kept_other)
+
+
+def _compact_layer_record(
+    lr: dict[str, Any],
+    max_segs_per_layer: int = 2000,
+    max_seams_per_layer: int = 250,
+) -> dict[str, Any]:
+    """Bound per-layer memory as soon as a layer closes while keeping walls and critical features."""
+    codes = lr["codes"]
+    coords = lr["coords"]
+    seams = lr["seams"]
+    if lr["z"] is None:
+        if len(coords) >= 3:
+            lr["z"] = float(coords[2])
+        elif len(seams) >= 3:
+            lr["z"] = float(seams[2])
+        else:
+            lr["z"] = 0.0
+
+    n_segs = len(codes)
+    if n_segs > max_segs_per_layer:
+        keep_idx = _select_balanced_indices(codes, max_segs_per_layer)
+        new_coords = array("f")
+        new_codes = array("B")
+        for i in keep_idx:
+            base = i * 6
+            new_coords.extend(coords[base : base + 6])
+            new_codes.append(codes[i])
+        lr["coords"] = new_coords
+        lr["codes"] = new_codes
+
+    n_seams = len(seams) // 3
+    if n_seams > max_seams_per_layer:
+        s_step = max(2, math.ceil(n_seams / max_seams_per_layer))
+        new_seams = array("f")
+        for i in range(0, n_seams, s_step):
+            sb = i * 3
+            new_seams.extend(seams[sb : sb + 3])
+        lr["seams"] = new_seams
+
+    return lr
+
+
+def _finalize_plate_render_data(
+    layer_records: list[dict[str, Any]],
+    feature_counts: dict[int, int],
+) -> dict[str, Any]:
+    """Bucket tall layer stacks uniformly by Z height and pack into compact render buffers."""
+    try:
+        from .geometry import np  # type: ignore
+    except Exception:
+        np = None
+
+    non_empty = [lr for lr in layer_records if len(lr["codes"]) > 0 or len(lr["seams"]) > 0]
+    total_layers = len(non_empty)
+    if total_layers == 0:
+        return {
+            "segments": [],
+            "seams": [],
+            "bbox_min": [0.0, 0.0, 0.0],
+            "bbox_max": [0.0, 0.0, 0.0],
+            "feature_counts": dict(feature_counts),
+            "layer_count": 0,
+            "kept_layers": 0,
+        }
+
+    for lr in non_empty:
+        if lr.get("z") is None:
+            if len(lr["coords"]) >= 3:
+                lr["z"] = float(lr["coords"][2])
+            elif len(lr["seams"]) >= 3:
+                lr["z"] = float(lr["seams"][2])
+            else:
+                lr["z"] = 0.0
+
+    # Each bucket entry holds (layer_indices_for_full_layer, extra_critical_coords, extra_critical_codes)
+    bucket_payloads: list[tuple[list[int], array, array]] = []
+    kept_layer_indices: set[int] = set()
+
+    if total_layers <= 560:
+        for i in range(total_layers):
+            bucket_payloads.append(([i], array("f"), array("B")))
+            kept_layer_indices.add(i)
+    else:
+        z_min = min(float(lr["z"]) for lr in non_empty)
+        z_max = max(float(lr["z"]) for lr in non_empty)
+        z_span = max(z_max - z_min, 1e-3)
+        num_buckets = 540
+        bucket_step = z_span / num_buckets
+        always_indices = set(range(min(3, total_layers))) | set(range(max(0, total_layers - 3), total_layers))
+
+        buckets: dict[int, list[int]] = {}
+        for idx, lr in enumerate(non_empty):
+            frac = (float(lr["z"]) - z_min) / z_span
+            b_idx = min(num_buckets - 1, max(0, int(frac * num_buckets)))
+            buckets.setdefault(b_idx, []).append(idx)
+
+        for b_idx in sorted(buckets):
+            cand_indices = buckets[b_idx]
+            bucket_mid_z = z_min + (b_idx + 0.5) * bucket_step
+            rep_idx = min(
+                cand_indices,
+                key=lambda i: (abs(float(non_empty[i]["z"]) - bucket_mid_z), -len(non_empty[i]["codes"])),
+            )
+            bucket_kept = sorted({rep_idx} | (set(cand_indices) & always_indices))
+            kept_layer_indices.update(bucket_kept)
+
+            extra_coords = array("f")
+            extra_codes = array("B")
+            extra_budget = 200
+            for other_i in cand_indices:
+                if other_i in bucket_kept or not non_empty[other_i]["has_critical"]:
+                    continue
+                o_codes = non_empty[other_i]["codes"]
+                o_coords = non_empty[other_i]["coords"]
+                for s_i, code in enumerate(o_codes):
+                    if code in (3, 4):
+                        sb = s_i * 6
+                        extra_coords.extend(o_coords[sb : sb + 6])
+                        extra_codes.append(code)
+                        if len(extra_codes) >= extra_budget:
+                            break
+                if len(extra_codes) >= extra_budget:
+                    break
+
+            bucket_payloads.append((bucket_kept, extra_coords, extra_codes))
+
+    # Compute total segment count and apply per-bucket proportional cap if > 220k
+    max_segs = 220000
+    bucket_seg_counts = [
+        sum(len(non_empty[i]["codes"]) for i in layer_idxs) + len(ex_codes)
+        for layer_idxs, _, ex_codes in bucket_payloads
+    ]
+    total_segs = sum(bucket_seg_counts)
+    per_bucket_cap = max(120, max_segs // max(1, len(bucket_payloads))) if total_segs > max_segs else 0
+
+    seg_chunks: list[Any] = []
+    seam_chunks: list[Any] = []
+    fallback_segs: list[tuple[float, float, float, float, float, float, int]] = []
+    fallback_seams: list[tuple[float, float, float]] = []
+
+    for layer_idxs, ex_coords, ex_codes in bucket_payloads:
+        b_coords = array("f")
+        b_codes = array("B")
+        for i in layer_idxs:
+            lr = non_empty[i]
+            b_coords.extend(lr["coords"])
+            b_codes.extend(lr["codes"])
+            if len(lr["seams"]) >= 3:
+                if np is not None:
+                    seam_chunks.append(np.frombuffer(lr["seams"], dtype=np.float32).reshape(-1, 3).copy())
+                else:
+                    sm = lr["seams"]
+                    for si in range(0, len(sm) - 2, 3):
+                        fallback_seams.append((sm[si], sm[si + 1], sm[si + 2]))
+        if ex_codes:
+            b_coords.extend(ex_coords)
+            b_codes.extend(ex_codes)
+
+        if per_bucket_cap and len(b_codes) > per_bucket_cap:
+            keep_idx = _select_balanced_indices(b_codes, per_bucket_cap)
+            trimmed_coords = array("f")
+            trimmed_codes = array("B")
+            for ki in keep_idx:
+                kb = ki * 6
+                trimmed_coords.extend(b_coords[kb : kb + 6])
+                trimmed_codes.append(b_codes[ki])
+            b_coords = trimmed_coords
+            b_codes = trimmed_codes
+
+        if len(b_codes) > 0:
+            if np is not None:
+                c_np = np.frombuffer(b_coords, dtype=np.float32).reshape(-1, 6)
+                f_np = np.frombuffer(b_codes, dtype=np.uint8).astype(np.float32).reshape(-1, 1)
+                seg_chunks.append(np.hstack((c_np, f_np)))
+            else:
+                for si, code in enumerate(b_codes):
+                    sb = si * 6
+                    fallback_segs.append((
+                        b_coords[sb], b_coords[sb + 1], b_coords[sb + 2],
+                        b_coords[sb + 3], b_coords[sb + 4], b_coords[sb + 5],
+                        int(code),
+                    ))
+
+    if np is not None:
+        seg_out: Any = np.vstack(seg_chunks) if seg_chunks else np.zeros((0, 7), dtype=np.float32)
+        seam_out: Any = np.vstack(seam_chunks) if seam_chunks else np.zeros((0, 3), dtype=np.float32)
+        if len(seam_out) > 15000:
+            s_step = max(2, math.ceil(len(seam_out) / 15000))
+            seam_out = seam_out[::s_step]
+
+        bmin = [math.inf, math.inf, math.inf]
+        bmax = [-math.inf, -math.inf, -math.inf]
+        if len(seg_out) > 0:
+            smin0 = np.min(seg_out[:, 0:3], axis=0)
+            smin1 = np.min(seg_out[:, 3:6], axis=0)
+            smax0 = np.max(seg_out[:, 0:3], axis=0)
+            smax1 = np.max(seg_out[:, 3:6], axis=0)
+            for ax in range(3):
+                bmin[ax] = min(bmin[ax], float(smin0[ax]), float(smin1[ax]))
+                bmax[ax] = max(bmax[ax], float(smax0[ax]), float(smax1[ax]))
+        if len(seam_out) > 0:
+            sm_min = np.min(seam_out, axis=0)
+            sm_max = np.max(seam_out, axis=0)
+            for ax in range(3):
+                bmin[ax] = min(bmin[ax], float(sm_min[ax]))
+                bmax[ax] = max(bmax[ax], float(sm_max[ax]))
+        if not math.isfinite(bmin[0]):
+            bmin = [0.0, 0.0, 0.0]
+            bmax = [0.0, 0.0, 0.0]
+    else:
+        seg_out = fallback_segs
+        seam_out = fallback_seams
+        if len(seam_out) > 15000:
+            s_step = max(2, math.ceil(len(seam_out) / 15000))
+            seam_out = seam_out[::s_step]
+        bmin = [math.inf, math.inf, math.inf]
+        bmax = [-math.inf, -math.inf, -math.inf]
+        for x0, y0, z0, x1, y1, z1, _fc in seg_out:
+            bmin[0] = min(bmin[0], x0, x1)
+            bmin[1] = min(bmin[1], y0, y1)
+            bmin[2] = min(bmin[2], z0, z1)
+            bmax[0] = max(bmax[0], x0, x1)
+            bmax[1] = max(bmax[1], y0, y1)
+            bmax[2] = max(bmax[2], z0, z1)
+        for sx, sy, sz in seam_out:
+            bmin[0] = min(bmin[0], sx)
+            bmin[1] = min(bmin[1], sy)
+            bmin[2] = min(bmin[2], sz)
+            bmax[0] = max(bmax[0], sx)
+            bmax[1] = max(bmax[1], sy)
+            bmax[2] = max(bmax[2], sz)
+        if not math.isfinite(bmin[0]):
+            bmin = [0.0, 0.0, 0.0]
+            bmax = [0.0, 0.0, 0.0]
+
+    return {
+        "segments": seg_out,
+        "seams": seam_out,
+        "bbox_min": bmin,
+        "bbox_max": bmax,
+        "feature_counts": dict(feature_counts),
+        "layer_count": total_layers,
+        "kept_layers": len(kept_layer_indices),
+    }
 
 
 def _percentile(sorted_vals: list[float], pct: float) -> float:
@@ -140,6 +508,8 @@ def _summarize_gcode_lines(
     lines: Iterable[str],
     filename: str = "sliced.gcode",
     size_bytes: int | None = None,
+    *,
+    include_render_data: bool = False,
 ) -> dict[str, Any]:
     """Stream-analyze G-code lines in O(1) memory using collections.deque."""
     head_lines: list[str] = []
@@ -150,6 +520,8 @@ def _summarize_gcode_lines(
     declared_max_z = 0.0
     move_max_z = 0.0
     in_end_gcode = False
+    in_config_block = False
+    in_thumbnail_block = False
     m104_set: set[str] = set()
     m140_set: set[str] = set()
     has_pause = False
@@ -165,9 +537,10 @@ def _summarize_gcode_lines(
     last_tool: str | None = None
     counted_bytes = 0
 
-    # Per-plate physics state (reset across multi-plate .gcode.3mf boundaries)
+    # Per-plate physics & optional exterior render state (reset across multi-plate .gcode.3mf boundaries)
     cur_x = 0.0
     cur_y = 0.0
+    cur_z = 0.0
     cur_e = 0.0
     cur_f_mm_s = 60.0
     rel_e = True
@@ -176,11 +549,17 @@ def _summarize_gcode_lines(
     cur_layer_height = 0.0
     plate_layer_count = 0
     in_retract_seq = False
+    saw_travel_since_extrude = True
     cum_pos_e = 0.0
     use_volumetric_e = False
     filament_diameter = 1.75
     plate_retract_events: list[float] = []
     completed_plate_retracts: list[tuple[list[float], bool, float]] = []
+
+    render_layers: list[dict[str, Any]] = []
+    render_cur_layer: dict[str, Any] = _new_render_layer()
+    render_feat_counts: dict[int, int] = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0}
+    completed_render_plates: list[dict[str, Any]] = []
 
     total_retractions = 0
     rng = random.Random(42)
@@ -196,17 +575,28 @@ def _summarize_gcode_lines(
         if raw_line == _PLATE_BOUNDARY_SENTINEL:
             if plate_retract_events:
                 completed_plate_retracts.append((plate_retract_events, use_volumetric_e, filament_diameter))
+            if include_render_data:
+                if len(render_cur_layer["codes"]) > 0 or len(render_cur_layer["seams"]) > 0:
+                    render_layers.append(_compact_layer_record(render_cur_layer))
+                completed_render_plates.append(_finalize_plate_render_data(render_layers, render_feat_counts))
+                render_layers = []
+                render_cur_layer = _new_render_layer()
+                render_feat_counts = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0}
             cur_x = 0.0
             cur_y = 0.0
+            cur_z = 0.0
             cur_e = 0.0
             cur_f_mm_s = 60.0
             rel_e = True
             in_end_gcode = False
+            in_config_block = False
+            in_thumbnail_block = False
             cur_feature = ""
             cur_line_width = 0.0
             cur_layer_height = 0.0
             plate_layer_count = 0
             in_retract_seq = False
+            saw_travel_since_extrude = True
             cum_pos_e = 0.0
             use_volumetric_e = False
             filament_diameter = 1.75
@@ -221,18 +611,41 @@ def _summarize_gcode_lines(
             continue
 
         if s[0] == ";":
-            if idx < 220 and len(s) > 2:
-                head_lines.append(s)
-            if len(s) > 2:
-                tail_lines.append(s)
-
             cs = s[1:].lstrip()
             csl = cs.lower()
 
+            if csl.startswith("config_block_start"):
+                in_config_block = True
+                continue
+            if csl.startswith("config_block_end"):
+                in_config_block = False
+                continue
+            if csl.startswith("thumbnail begin"):
+                in_thumbnail_block = True
+                continue
+            if csl.startswith("thumbnail end"):
+                in_thumbnail_block = False
+                continue
+            if csl.startswith("executable_block_start"):
+                in_end_gcode = False
+
+            if not in_config_block and not in_thumbnail_block:
+                if len(head_lines) < 60 and len(s) > 2:
+                    head_lines.append(s)
+                if len(s) > 2:
+                    tail_lines.append(s)
+
+            if in_thumbnail_block:
+                continue
+
             if csl.startswith(("change_layer", "layer_change", "layer:")):
+                in_end_gcode = False
                 layer_count += 1
                 plate_layer_count += 1
                 cur_feature = ""
+                if include_render_data and (len(render_cur_layer["codes"]) > 0 or len(render_cur_layer["seams"]) > 0):
+                    render_layers.append(_compact_layer_record(render_cur_layer))
+                    render_cur_layer = _new_render_layer()
                 continue
 
             if csl.startswith("feature:"):
@@ -275,14 +688,17 @@ def _summarize_gcode_lines(
                     filament_diameter = vals[0]
                 continue
 
-            if _RE_END_GCODE_MARKER.search(s):
+            if not in_config_block and "=" not in s and _RE_END_GCODE_MARKER.search(s):
                 in_end_gcode = True
                 continue
 
             m_z = _RE_MAX_Z_COMMENT.match(s)
             if m_z:
                 try:
-                    declared_max_z = max(declared_max_z, float(m_z.group(1)))
+                    zv_c = float(m_z.group(1))
+                    declared_max_z = max(declared_max_z, zv_c)
+                    if cur_z == 0.0 and csl.startswith("z_height:"):
+                        cur_z = zv_c
                 except ValueError:
                     pass
                 continue
@@ -362,10 +778,14 @@ def _summarize_gcode_lines(
         if c0_cmd == "G" and len(code) >= 2 and code[1] in ("0", "1", "2", "3") and (len(code) == 2 or code[2] == " "):
             parts = code.split()
             cmd = parts[0]
-            nx, ny = cur_x, cur_y
+            nx, ny, nz = cur_x, cur_y, cur_z
             has_xy = False
+            has_z = False
             has_e = False
             e_val = 0.0
+            i_off = 0.0
+            j_off = 0.0
+            has_ij = False
             for tok in parts[1:]:
                 if len(tok) < 2:
                     continue
@@ -383,13 +803,27 @@ def _summarize_gcode_lines(
                     except ValueError:
                         pass
                 elif tc == "Z":
-                    if not in_end_gcode:
-                        try:
-                            zv = float(tok[1:])
-                            if 0.0 <= zv <= 2000.0:
+                    try:
+                        zv = float(tok[1:])
+                        if 0.0 <= zv <= 2000.0:
+                            nz = zv
+                            has_z = True
+                            if not in_end_gcode:
                                 move_max_z = max(move_max_z, zv)
-                        except ValueError:
-                            pass
+                    except ValueError:
+                        pass
+                elif tc == "I":
+                    try:
+                        i_off = float(tok[1:])
+                        has_ij = True
+                    except ValueError:
+                        pass
+                elif tc == "J":
+                    try:
+                        j_off = float(tok[1:])
+                        has_ij = True
+                    except ValueError:
+                        pass
                 elif tc == "E":
                     try:
                         e_val = float(tok[1:])
@@ -403,8 +837,6 @@ def _summarize_gcode_lines(
                             cur_f_mm_s = fv / 60.0
                     except ValueError:
                         pass
-                elif tc == "G" and cmd == "G1" and tok == "G92":
-                    pass
 
             if not in_end_gcode:
                 de = 0.0
@@ -421,7 +853,7 @@ def _summarize_gcode_lines(
                         in_retract_seq = False
                         cum_pos_e += de
 
-                if cmd == "G1" and has_xy and de > 0.001:
+                if cmd in ("G1", "G2", "G3") and has_xy and de > 0.001:
                     seg_len = math.hypot(nx - cur_x, ny - cur_y)
                     if cur_feature == "outer wall" and plate_layer_count > 2 and cur_f_mm_s > 0.0:
                         outer_wall_seen += 1
@@ -432,8 +864,16 @@ def _summarize_gcode_lines(
                             if pos < 4000:
                                 outer_wall_speeds[pos] = cur_f_mm_s
 
-                    if seg_len >= 5.0 and cur_line_width > 0.0 and cur_layer_height > 0.0 and cur_f_mm_s > 0.0:
-                        flow = cur_line_width * cur_layer_height * cur_f_mm_s
+                    if cmd == "G1" and seg_len >= 1.5 and cur_f_mm_s > 0.0:
+                        # Bound effective speed by typical 5000 mm/s^2 accel ramp so short segments do not inflate flow
+                        v_eff = min(cur_f_mm_s, math.sqrt(2.0 * 5000.0 * seg_len))
+                        if cur_line_width > 0.0 and cur_layer_height > 0.0:
+                            flow = cur_line_width * cur_layer_height * v_eff
+                        else:
+                            diam = filament_diameter if filament_diameter > 0.5 else 1.75
+                            area_mm2 = math.pi * (diam * 0.5) ** 2
+                            vol_mm3 = de if use_volumetric_e else (de * area_mm2)
+                            flow = vol_mm3 / max(seg_len / max(v_eff, 0.1), 1e-6)
                         flow_seen += 1
                         if len(flow_samples) < 4000:
                             flow_samples.append(flow)
@@ -442,8 +882,35 @@ def _summarize_gcode_lines(
                             if pos < 4000:
                                 flow_samples[pos] = flow
 
+                    if include_render_data:
+                        if render_cur_layer["z"] is None:
+                            render_cur_layer["z"] = float(cur_z)
+                        if cur_feature in ("outer wall", "external perimeter") and saw_travel_since_extrude:
+                            render_cur_layer["seams"].extend((float(cur_x), float(cur_y), float(cur_z)))
+                        saw_travel_since_extrude = False
+                        feat_code = _EXTERIOR_FEATURE_CODES.get(cur_feature, 0)
+                        if feat_code > 0:
+                            if feat_code in (3, 4):
+                                render_cur_layer["has_critical"] = True
+                            if cmd in ("G2", "G3") and has_ij and (abs(i_off) > 1e-5 or abs(j_off) > 1e-5):
+                                arc_segs = _subdivide_arc(cur_x, cur_y, nx, ny, cur_z, nz, i_off, j_off, cw=(cmd == "G2"))
+                                r_coords = render_cur_layer["coords"]
+                                r_codes = render_cur_layer["codes"]
+                                for ax0, ay0, az0, ax1, ay1, az1 in arc_segs:
+                                    r_coords.extend((ax0, ay0, az0, ax1, ay1, az1))
+                                    r_codes.append(feat_code)
+                                render_feat_counts[feat_code] = render_feat_counts.get(feat_code, 0) + len(arc_segs)
+                            else:
+                                render_cur_layer["coords"].extend((cur_x, cur_y, cur_z, nx, ny, nz))
+                                render_cur_layer["codes"].append(feat_code)
+                                render_feat_counts[feat_code] = render_feat_counts.get(feat_code, 0) + 1
+                else:
+                    saw_travel_since_extrude = True
+
             if has_xy:
                 cur_x, cur_y = nx, ny
+            if has_z:
+                cur_z = nz
             continue
 
         if code.startswith("G10"):
@@ -501,6 +968,10 @@ def _summarize_gcode_lines(
 
     if plate_retract_events:
         completed_plate_retracts.append((plate_retract_events, use_volumetric_e, filament_diameter))
+    if include_render_data:
+        if len(render_cur_layer["codes"]) > 0 or len(render_cur_layer["seams"]) > 0:
+            render_layers.append(_compact_layer_record(render_cur_layer))
+        completed_render_plates.append(_finalize_plate_render_data(render_layers, render_feat_counts))
 
     retraction_peak_per_10mm = 0
     for ev_list, vol_e, f_diam in completed_plate_retracts:
@@ -541,7 +1012,7 @@ def _summarize_gcode_lines(
 
     final_max_z = declared_max_z if declared_max_z > 0.0 else move_max_z
     tail_list = list(tail_lines)
-    return {
+    out: dict[str, Any] = {
         "ok": True,
         "filename": filename,
         "size_mb": round(total_bytes / (1024 * 1024), 2),
@@ -575,16 +1046,33 @@ def _summarize_gcode_lines(
             "filament_diameter_mm": round(filament_diameter, 2),
         },
     }
+    if include_render_data:
+        out["_render_data"] = {"plates": completed_render_plates}
+    return out
 
 
-def summarize_gcode_text(gcode_text: str, filename: str = "sliced.gcode") -> dict[str, Any]:
+def summarize_gcode_text(
+    gcode_text: str,
+    filename: str = "sliced.gcode",
+    *,
+    include_render_data: bool = False,
+) -> dict[str, Any]:
     """Summarize G-code from an in-memory string."""
     text = "" if gcode_text is None else str(gcode_text)
     size_bytes = len(text.encode("utf-8", errors="ignore"))
-    return _summarize_gcode_lines(io.StringIO(text), filename=filename, size_bytes=size_bytes)
+    return _summarize_gcode_lines(
+        io.StringIO(text),
+        filename=filename,
+        size_bytes=size_bytes,
+        include_render_data=include_render_data,
+    )
 
 
-def summarize_gcode_file(path: str | Path) -> dict[str, Any]:
+def summarize_gcode_file(
+    path: str | Path,
+    *,
+    include_render_data: bool = False,
+) -> dict[str, Any]:
     """
     Stream-summarize a `.gcode` or `.gcode.3mf` file directly from disk
     without loading large files into RAM.
@@ -594,6 +1082,12 @@ def summarize_gcode_file(path: str | Path) -> dict[str, Any]:
         return {"ok": False, "filename": p.name, "error": f"File not found: {p}"}
 
     size_bytes = p.stat().st_size
+    if size_bytes > _MAX_GCODE_FILE_BYTES:
+        return {
+            "ok": False,
+            "filename": p.name,
+            "error": f"File too large ({size_bytes / (1024 * 1024):.1f} MB > 250 MB limit).",
+        }
 
     # Support `.gcode.3mf` (ZIP archive containing Metadata/plate_*.gcode)
     if p.suffix.lower() == ".3mf" or zipfile.is_zipfile(p):
@@ -601,16 +1095,32 @@ def summarize_gcode_file(path: str | Path) -> dict[str, Any]:
             with zipfile.ZipFile(p, "r") as zf:
                 names = zf.namelist()
                 plate_gcodes = sorted(
-                    n for n in names
-                    if re.match(r"^Metadata/plate_\d+\.gcode$", n, re.IGNORECASE)
+                    (
+                        n for n in names
+                        if re.match(r"^Metadata/plate_\d+\.gcode$", n, re.IGNORECASE)
+                    ),
+                    key=_natural_plate_sort_key,
                 )
                 if not plate_gcodes:
-                    plate_gcodes = sorted(n for n in names if n.lower().endswith(".gcode"))
+                    plate_gcodes = sorted(
+                        (n for n in names if n.lower().endswith(".gcode")),
+                        key=_natural_plate_sort_key,
+                    )
                 if not plate_gcodes:
                     return {
                         "ok": False,
                         "filename": p.name,
                         "error": "No embedded plate_*.gcode found inside 3MF archive.",
+                    }
+                total_uncompressed = sum(zf.getinfo(m).file_size for m in plate_gcodes)
+                if total_uncompressed > _MAX_ZIP_UNCOMPRESSED_BYTES:
+                    return {
+                        "ok": False,
+                        "filename": p.name,
+                        "error": (
+                            f"Embedded G-code uncompressed size too large "
+                            f"({total_uncompressed / (1024 * 1024):.1f} MB > 400 MB limit)."
+                        ),
                     }
 
                 def _iter_zip_lines() -> Iterable[str]:
@@ -621,7 +1131,12 @@ def summarize_gcode_file(path: str | Path) -> dict[str, Any]:
                             text_stream = io.TextIOWrapper(raw_stream, encoding="utf-8", errors="replace")
                             yield from text_stream
 
-                res = _summarize_gcode_lines(_iter_zip_lines(), filename=p.name, size_bytes=size_bytes)
+                res = _summarize_gcode_lines(
+                    _iter_zip_lines(),
+                    filename=p.name,
+                    size_bytes=size_bytes,
+                    include_render_data=include_render_data,
+                )
                 res["embedded_gcode_files"] = plate_gcodes
                 return res
         except Exception as exc:
@@ -629,7 +1144,12 @@ def summarize_gcode_file(path: str | Path) -> dict[str, Any]:
 
     try:
         with p.open("r", encoding="utf-8", errors="replace") as fh:
-            return _summarize_gcode_lines(fh, filename=p.name, size_bytes=size_bytes)
+            return _summarize_gcode_lines(
+                fh,
+                filename=p.name,
+                size_bytes=size_bytes,
+                include_render_data=include_render_data,
+            )
     except Exception as exc:
         return {"ok": False, "filename": p.name, "error": f"Failed to read G-code file: {exc}"}
 

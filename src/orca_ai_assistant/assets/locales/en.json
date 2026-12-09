@@ -56,6 +56,8 @@
   "tip_auto_ctx": "Automatically include 3D geometry, presets & Pre-Flight checks in AI requests",
   "chk_include_gcode": "📜 Start/End G-code",
   "tip_include_gcode": "Attach custom printer & filament Start/End/Layer G-code to the AI prompt",
+  "chk_attach_preview": "🖼 Preview (mesh/slice)",
+  "tip_attach_preview": "Attach a 4-view PNG slice & support preview (or 3D mesh overhang map before slicing) to vision-capable chats",
   "q_full_audit": "🔍 Full Audit",
   "q_supports": "📐 Overhangs & Supports",
   "q_strength": "💪 Part Strength",

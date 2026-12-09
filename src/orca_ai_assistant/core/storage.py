@@ -298,7 +298,15 @@ class StorageManager:
                         pass
             elif k == "mcp_port":
                 merged["mcp_port"] = self._sanitize_mcp_port(v)
-            elif k in ("mcp_enabled", "mcp_require_auth", "mcp_allow_write", "mcp_allow_gcode_write", "follow_slicer_language"):
+            elif k in (
+                "mcp_enabled",
+                "mcp_require_auth",
+                "mcp_allow_write",
+                "mcp_allow_gcode_write",
+                "mcp_allow_force",
+                "follow_slicer_language",
+                "attach_visual_preview",
+            ):
                 merged[k] = bool(v)
             elif k == "mcp_token":
                 merged["mcp_token"] = str(v or "").strip()
@@ -457,7 +465,15 @@ class StorageManager:
                             pass
                 elif k == "mcp_port":
                     self._settings["mcp_port"] = self._sanitize_mcp_port(v)
-                elif k in ("mcp_enabled", "mcp_require_auth", "mcp_allow_write", "mcp_allow_gcode_write", "follow_slicer_language"):
+                elif k in (
+                "mcp_enabled",
+                "mcp_require_auth",
+                "mcp_allow_write",
+                "mcp_allow_gcode_write",
+                "mcp_allow_force",
+                "follow_slicer_language",
+                "attach_visual_preview",
+            ):
                     self._settings[k] = bool(v)
                 elif k == "mcp_token":
                     self._settings["mcp_token"] = str(v or "").strip()

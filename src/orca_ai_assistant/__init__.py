@@ -6,6 +6,7 @@ import importlib
 import json
 import os
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -310,7 +311,7 @@ if _PAGES_BASE is not None:
             try:
                 ctrl = get_controller()
                 ctrl.unregister_page(self)
-                if not ctrl.has_open_views():
+                if not ctrl.has_open_views() and not bool(ctrl.storage.get_settings().get("mcp_enabled", False)):
                     ctrl.shutdown_mcp_server()
             except Exception:
                 pass
@@ -397,6 +398,23 @@ if orca is not None and hasattr(orca, "plugin") and hasattr(orca, "base"):
                 orca.register_capability(OrcaAIDockScript)
             if OrcaAIGcodeAuditor is not None:
                 orca.register_capability(OrcaAIGcodeAuditor)
+
+            # Lazy auto-start MCP after registration if enabled in settings
+            try:
+                if bool((get_controller().storage.get_settings() or {}).get("mcp_enabled", False)):
+                    def _lazy_start_mcp() -> None:
+                        try:
+                            c = get_controller()
+                            if bool((c.storage.get_settings() or {}).get("mcp_enabled", False)):
+                                c.sync_mcp_server(emit_update=False)
+                        except Exception:
+                            pass
+
+                    timer = threading.Timer(1.5, _lazy_start_mcp)
+                    timer.daemon = True
+                    timer.start()
+            except Exception:
+                pass
 else:
     class OrcaAIAssistantPlugin:  # type: ignore[no-redef]
         """Stub plugin class when imported outside OrcaSlicer host."""

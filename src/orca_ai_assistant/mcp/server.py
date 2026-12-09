@@ -11,7 +11,10 @@ import datetime as dt
 import hmac
 import http.server
 import json
+from pathlib import Path
 import secrets
+import socket
+import sys
 import threading
 import urllib.parse
 from collections import deque
@@ -23,18 +26,59 @@ from orca_ai_assistant.orca_bridge.gcode_codec import lint_custom_gcode, make_un
 from orca_ai_assistant.orca_bridge.mesh_renderer import capture_and_render_plate_preview
 from orca_ai_assistant.orca_bridge.presets import read_live_setting_value
 from orca_ai_assistant.orca_bridge.prompts import build_context_markdown
+from orca_ai_assistant.orca_bridge.slice_renderer import render_slice_preview_from_file
 
 if TYPE_CHECKING:
     from orca_ai_assistant.controller.controller import AssistantController
 
 _SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
 _MAX_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB
+_MAX_BATCH_SIZE = 16
+_MAX_MCP_GCODE_FILE_BYTES = 250 * 1024 * 1024  # 250 MiB
+_ALLOWED_GCODE_EXTS = frozenset({".gcode", ".gco", ".3mf"})
 _ALLOWED_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost"})
+_SYS_ACTIVE_MCP_ATTR = "_orca_ai_assistant_active_mcp"
+_SYS_MCP_LOCK_ATTR = "_orca_ai_assistant_mcp_lock"
+
+
+def _validate_mcp_gcode_path(raw_path: str) -> tuple[Path | None, str | None]:
+    raw = str(raw_path or "").strip()
+    if not raw or "\x00" in raw:
+        return None, "Invalid gcode_path."
+    if raw.startswith(("\\\\", "//")):
+        return None, "UNC / network / device paths are not permitted."
+    p = Path(raw)
+    if p.suffix.lower() not in _ALLOWED_GCODE_EXTS:
+        return None, "Unsupported extension: only .gcode, .gco, and .3mf (.gcode.3mf) files are allowed."
+    try:
+        resolved = p.resolve()
+    except Exception as exc:
+        return None, f"Invalid gcode_path: {exc}"
+    if str(resolved).startswith(("\\\\", "//")):
+        return None, "UNC / network / device paths are not permitted."
+    if not resolved.is_file():
+        return None, f"G-code file not found: {resolved.name}"
+    try:
+        size_b = resolved.stat().st_size
+    except OSError as exc:
+        return None, f"Cannot read G-code file: {exc}"
+    if size_b > _MAX_MCP_GCODE_FILE_BYTES:
+        return None, f"G-code file too large ({size_b / (1024 * 1024):.1f} MB > 250 MB limit)."
+    return resolved, None
+
+
+def _get_process_mcp_lock() -> threading.RLock:
+    lock = getattr(sys, _SYS_MCP_LOCK_ATTR, None)
+    if lock is None:
+        lock = threading.RLock()
+        setattr(sys, _SYS_MCP_LOCK_ATTR, lock)
+    return lock
 
 _SERVER_INSTRUCTIONS = (
     "You are connected to a live OrcaSlicer 2.5+ instance via Orca AI Assistant MCP.\n"
-    "- Read-only inspection tools (`get_scene_info`, `render_plate_preview`, `get_presets`, `get_setting`, "
-    "`run_preflight_check`, `get_last_slice_report`, `get_custom_gcode`) query live slicer state.\n"
+    "- Read-only inspection tools (`get_scene_info`, `render_plate_preview`, `render_slice_preview`, "
+    "`get_presets`, `get_setting`, `run_preflight_check`, `get_last_slice_report`, `get_custom_gcode`) "
+    "query live slicer state and toolpath renders.\n"
     "- Modify standard settings with `apply_settings` (hardware-limit guarded & reversible via `undo_last_apply`).\n"
     "- For Printer/Filament/Layer Custom G-code (`machine_start_gcode`, `machine_end_gcode`, etc.), "
     "ALWAYS inspect first with `get_custom_gcode` and edit via `set_custom_gcode`, which runs a static "
@@ -73,7 +117,7 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "views": {
                     "type": "array",
-                    "items": {"type": "string", "enum": ["top", "front", "side", "bottom"]},
+                    "items": {"type": "string", "enum": ["top", "front", "side", "back", "bottom"]},
                     "description": "Orthographic views to include horizontally (default: ['top', 'front', 'bottom']).",
                 },
                 "panel_size": {
@@ -82,6 +126,48 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "maximum": 320,
                     "default": 240,
                     "description": "Pixel width/height of each square view panel (96..320, default: 240).",
+                },
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "idempotentHint": True},
+    },
+    {
+        "name": "render_slice_preview",
+        "description": (
+            "Render a Z-buffered PNG preview of sliced G-code exterior toolpaths (outer walls in orange, "
+            "tree/normal supports in green, support interfaces in dark green, overhang walls/bridges in blue, "
+            "brim/skirt in cyan, and seam points in white) for visual inspection of support coverage and overhangs."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "views": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": ["top", "front", "side", "back", "bottom"]},
+                    "description": "Orthographic views to render (default: ['front', 'side', 'back', 'bottom']).",
+                },
+                "panel_size": {
+                    "type": "integer",
+                    "minimum": 96,
+                    "maximum": 320,
+                    "default": 240,
+                    "description": "Pixel width/height of each square view panel (96..320, default: 240).",
+                },
+                "plate_index": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "default": 0,
+                    "description": "0-based plate index inside multi-plate .gcode.3mf archives (default: 0).",
+                },
+                "include_seams": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Overlay detected seam start points as white dots (default: true).",
+                },
+                "gcode_path": {
+                    "type": "string",
+                    "description": "Optional explicit path to a .gcode / .gcode.3mf file (defaults to latest sliced file).",
                 },
             },
             "additionalProperties": False,
@@ -386,7 +472,7 @@ def _extract_origin_host(raw_origin: str) -> str:
 
 
 class _LocalMCPHTTPServer(http.server.ThreadingHTTPServer):
-    allow_reuse_address = True
+    allow_reuse_address = sys.platform != "win32"
     daemon_threads = True
 
     def __init__(
@@ -398,9 +484,18 @@ class _LocalMCPHTTPServer(http.server.ThreadingHTTPServer):
         self.mcp_owner = mcp_owner
         super().__init__(server_address, handler_cls)
 
+    def server_bind(self) -> None:
+        if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except OSError:
+                pass
+        super().server_bind()
+
 
 class _MCPRequestHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 30
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         # Never spam OrcaSlicer stdout/stderr with HTTP access logs.
@@ -573,6 +668,17 @@ class _MCPRequestHandler(http.server.BaseHTTPRequestHandler):
             if not decoded:
                 self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Empty JSON-RPC batch"}}, extra_headers=resp_headers)
                 return
+            if len(decoded) > _MAX_BATCH_SIZE:
+                self._send_json(
+                    400,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32600, "message": f"JSON-RPC batch too large (limit {_MAX_BATCH_SIZE})"},
+                    },
+                    extra_headers=resp_headers,
+                )
+                return
             responses = []
             for item in decoded:
                 r = owner.handle_jsonrpc(item)
@@ -615,8 +721,11 @@ class OrcaMCPServer:
         self.actual_port: int = self.requested_port
         self.session_id: str = secrets.token_hex(12)
         self._lock = threading.RLock()
+        self._dispatch_lock = threading.Lock()
+        self._stop_event = threading.Event()
         self._httpd: _LocalMCPHTTPServer | None = None
         self._thread: threading.Thread | None = None
+        self._owner_module: Any = sys.modules.get("orca_ai_assistant")
         self._last_error: str = ""
         self._recent_calls: deque[dict[str, Any]] = deque(maxlen=30)
 
@@ -624,7 +733,8 @@ class OrcaMCPServer:
     def is_running(self) -> bool:
         with self._lock:
             return (
-                self._httpd is not None
+                not self._stop_event.is_set()
+                and self._httpd is not None
                 and self._thread is not None
                 and self._thread.is_alive()
             )
@@ -639,50 +749,106 @@ class OrcaMCPServer:
         with self._lock:
             return self._last_error
 
-    def start(self) -> bool:
-        with self._lock:
-            if self.is_running:
-                return True
-            self._last_error = ""
-            try:
-                httpd = _LocalMCPHTTPServer((self.host, self.requested_port), _MCPRequestHandler, self)
-                self.actual_port = int(httpd.server_address[1])
-                thread = threading.Thread(
-                    target=httpd.serve_forever,
-                    name=f"orca-mcp-{self.actual_port}",
-                    daemon=True,
-                )
-                self._httpd = httpd
-                self._thread = thread
-                thread.start()
-                return True
-            except Exception as exc:
-                self._last_error = str(exc)
-                self._httpd = None
-                self._thread = None
-                return False
-
-    def stop(self) -> None:
-        with self._lock:
-            httpd = self._httpd
-            thread = self._thread
-            self._httpd = None
-            self._thread = None
-
-        if httpd is not None:
-            try:
-                httpd.shutdown()
-            except Exception:
-                pass
+    def _serve_loop(self, httpd: _LocalMCPHTTPServer) -> None:
+        httpd.timeout = 0.5
+        try:
+            while not self._stop_event.is_set():
+                # Watchdog: self-terminate zombie server if plugin module was reloaded/unloaded
+                if self._owner_module is not None and sys.modules.get("orca_ai_assistant") is not self._owner_module:
+                    self._stop_event.set()
+                    break
+                try:
+                    httpd.handle_request()
+                except Exception:
+                    if self._stop_event.is_set():
+                        break
+        finally:
             try:
                 httpd.server_close()
             except Exception:
                 pass
-        if thread is not None and thread.is_alive():
+            with _get_process_mcp_lock():
+                if getattr(sys, _SYS_ACTIVE_MCP_ATTR, None) is self:
+                    setattr(sys, _SYS_ACTIVE_MCP_ATTR, None)
+
+    def start(self) -> bool:
+        old_srv: OrcaMCPServer | None = None
+        with _get_process_mcp_lock():
+            with self._lock:
+                if self.is_running:
+                    return True
+                self._stop_event.clear()
+                self._last_error = ""
+                candidate = getattr(sys, _SYS_ACTIVE_MCP_ATTR, None)
+                if candidate is not None and candidate is not self:
+                    old_srv = candidate
+                    setattr(sys, _SYS_ACTIVE_MCP_ATTR, None)
+
+        if old_srv is not None:
             try:
-                thread.join(timeout=2.0)
+                old_srv.stop()
             except Exception:
                 pass
+
+        with _get_process_mcp_lock():
+            with self._lock:
+                if self.is_running:
+                    return True
+                try:
+                    httpd = _LocalMCPHTTPServer((self.host, self.requested_port), _MCPRequestHandler, self)
+                    self.actual_port = int(httpd.server_address[1])
+                    self._owner_module = sys.modules.get("orca_ai_assistant")
+                    thread = threading.Thread(
+                        target=self._serve_loop,
+                        args=(httpd,),
+                        name=f"orca-mcp-{self.actual_port}",
+                        daemon=True,
+                    )
+                    self._httpd = httpd
+                    self._thread = thread
+                    setattr(sys, _SYS_ACTIVE_MCP_ATTR, self)
+                    thread.start()
+                    return True
+                except OSError as exc:
+                    self._last_error = f"Port {self.requested_port} unavailable: {exc}"
+                    self._httpd = None
+                    self._thread = None
+                    return False
+                except Exception as exc:
+                    self._last_error = str(exc)
+                    self._httpd = None
+                    self._thread = None
+                    return False
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stop_event.set()
+            httpd = self._httpd
+            thread = self._thread
+            port = self.actual_port
+            host = self.host
+            self._httpd = None
+            self._thread = None
+
+        if httpd is not None:
+            if port and thread is not None and thread.is_alive():
+                try:
+                    with socket.create_connection((host, port), timeout=0.2):
+                        pass
+                except OSError:
+                    pass
+            try:
+                httpd.server_close()
+            except Exception:
+                pass
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            try:
+                thread.join(timeout=2.5)
+            except Exception:
+                pass
+        with _get_process_mcp_lock():
+            if getattr(sys, _SYS_ACTIVE_MCP_ATTR, None) is self:
+                setattr(sys, _SYS_ACTIVE_MCP_ATTR, None)
 
     def get_recent_calls(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -712,6 +878,7 @@ class OrcaMCPServer:
             "token": str(settings.get("mcp_token") or ""),
             "allow_write": bool(settings.get("mcp_allow_write", True)),
             "allow_gcode_write": bool(settings.get("mcp_allow_gcode_write", True)),
+            "allow_force": bool(settings.get("mcp_allow_force", False)),
             "error": self.last_error,
             "recent_calls": self.get_recent_calls(),
         }
@@ -819,7 +986,8 @@ class OrcaMCPServer:
             return self._rpc_err(req_id, -32602, f"Unknown tool: {tool_name}")
 
         try:
-            result, is_error, summary = self._execute_tool(tool_name, args)
+            with self._dispatch_lock:
+                result, is_error, summary = self._execute_tool(tool_name, args)
         except Exception as exc:
             result = {"ok": False, "error": str(exc)}
             is_error = True
@@ -932,6 +1100,52 @@ class OrcaMCPServer:
                 f"Rendered {len(rendered.get('rendered_objects') or [])} obj ({rendered.get('width')}x{rendered.get('height')})",
             )
 
+        if name == "render_slice_preview":
+            views_arg = args.get("views")
+            views_list = views_arg if isinstance(views_arg, list) else ["front", "side", "back", "bottom"]
+            try:
+                psize = int(args.get("panel_size") or 240)
+            except (TypeError, ValueError):
+                psize = 240
+            try:
+                plate_idx = max(0, int(args.get("plate_index") or 0))
+            except (TypeError, ValueError):
+                plate_idx = 0
+            include_seams = bool(args.get("include_seams", True))
+            gpath = str(args.get("gcode_path") or "").strip()
+            lang = self.controller.storage.get_lang()
+            if gpath:
+                validated_path, path_err = _validate_mcp_gcode_path(gpath)
+                if path_err or validated_path is None:
+                    return {"ok": False, "error": path_err or "Invalid gcode_path."}, True, "Invalid gcode_path"
+                rendered = render_slice_preview_from_file(
+                    validated_path,
+                    plate_index=plate_idx,
+                    views=views_list,
+                    panel_size=psize,
+                    include_seams=include_seams,
+                    lang=lang,
+                )
+            else:
+                rendered = self.controller.render_last_slice_preview(
+                    views=views_list,
+                    panel_size=psize,
+                    plate_index=plate_idx,
+                    include_seams=include_seams,
+                    lang=lang,
+                )
+            if not rendered.get("ok"):
+                return rendered, True, str(rendered.get("error") or "Slice render failed")
+            png_b64 = str(rendered.pop("png_b64", "") or "")
+            rendered["_mcp_extra_content"] = [
+                {"type": "image", "data": png_b64, "mimeType": "image/png"}
+            ]
+            return (
+                rendered,
+                False,
+                f"Rendered slice {rendered.get('width')}x{rendered.get('height')} ({rendered.get('segment_count', 0)} segs)",
+            )
+
         if name == "get_presets":
             include_gcode = bool(args.get("include_gcode", False))
             _, presets, _ = self.controller.capture_ui_snapshots(force=True, include_geometry=False, include_presets=True)
@@ -987,6 +1201,13 @@ class OrcaMCPServer:
         if name == "apply_settings":
             if not settings.get("mcp_allow_write", True):
                 return {"ok": False, "error": "Write access is disabled in Orca AI Assistant MCP settings (Read-Only mode)."}, True, "Blocked (read-only)"
+
+            want_force = bool(args.get("force", False))
+            if want_force and not settings.get("mcp_allow_force", False):
+                return {
+                    "ok": False,
+                    "error": "Override flag `force=true` is disabled in Orca AI Assistant settings (`mcp_allow_force=false`).",
+                }, True, "Blocked (force disabled)"
 
             changes = args.get("changes")
             if not isinstance(changes, list) or not changes:
@@ -1096,6 +1317,11 @@ class OrcaMCPServer:
             except (TypeError, ValueError):
                 slot = 1
             force = bool(args.get("force", False))
+            if force and not settings.get("mcp_allow_force", False):
+                return {
+                    "ok": False,
+                    "error": "Override flag `force=true` is disabled in Orca AI Assistant settings (`mcp_allow_force=false`).",
+                }, True, "Blocked (force disabled)"
 
             cat = CUSTOM_GCODE_KEYS[key]["category"]
             old_text = read_live_setting_value(key, category=cat, slot=slot)

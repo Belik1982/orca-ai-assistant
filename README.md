@@ -1,19 +1,28 @@
 # 🤖 Orca AI Assistant
 
 [![OrcaSlicer](https://img.shields.io/badge/OrcaSlicer-2.5%2B-0f968b?style=flat-square)](https://www.orcaslicer.com/)
-[![Version](https://img.shields.io/badge/version-3.2.2-blue?style=flat-square)](https://github.com/Belik1982/orca-ai-assistant/releases)
+[![Version](https://img.shields.io/badge/version-3.3.0-blue?style=flat-square)](https://github.com/Belik1982/orca-ai-assistant/releases)
 [![Languages](https://img.shields.io/badge/languages-EN%20%7C%20UA%20%7C%20RU-brightgreen?style=flat-square)](#)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](LICENSE)
 
 🌐 **Languages:** **🇬🇧 English** | [🇺🇦 Українська](README.uk.md) | [🇷🇺 Русский](README.ru.md)
 
-Interactive, **multilingual (English / Українська / Русский)** AI co-pilot and **built-in local MCP server** for **OrcaSlicer 2.5+** combining real-time **`numpy` 3D geometry & overhang analysis**, **pure-NumPy orthographic PNG mesh previews**, a **low-noise orientation detector**, a zero-token **Pre-Flight Scorecard**, **G-code physics audit**, **multi-slot AMS awareness**, **Custom G-code diff & safety linting**, **hardware-safe limits guard & 1-click reversible preset apply with Undo & Snapshots**, **Defect & Calibration Wizards**, **13+ BYOK & local AI providers**, and direct control from external AI desktop clients (Antigravity, Cursor, Claude Code, Claude Desktop).
+Interactive, **multilingual (English / Українська / Русский)** AI co-pilot and **built-in local MCP server** for **OrcaSlicer 2.5+** combining real-time **`numpy` 3D geometry & overhang analysis**, **pure-NumPy orthographic PNG mesh & sliced support previews**, a **low-noise orientation detector**, a zero-token **Pre-Flight Scorecard**, **G-code physics audit**, **multi-slot AMS awareness**, **Custom G-code diff & safety linting**, **hardware-safe limits guard & 1-click reversible preset apply with Undo & Snapshots**, **Defect & Calibration Wizards**, **13+ BYOK & local AI providers**, and direct control from external AI desktop clients (Antigravity, Cursor, Claude Code, Claude Desktop).
+
+---
+
+## ✨ What's New in v3.3.0 — Visual G-code & Support Previews, MCP Auto-Start & Hardening
+
+- **🧩 Pure-NumPy Sliced Toolpath & Support PNG Preview (`render_slice_preview` MCP tool & Chat Preview toggle)**: Renders orthographic `Front / Side / Back / Bottom / Top` PNG views directly from sliced `.gcode` / `.gcode.3mf` toolpaths with color-coded outer walls (orange), tree/normal supports (green), support interfaces (dark green), overhangs/bridges (blue), brim/skirt (cyan), and seam points (white) — using 540 Z-buckets, deterministic max-depth masking, and single-entry parse caching.
+- **👁️ Built-in AI Chat Visual Preview**: Optional **Attach visual preview** quick toggle (`chkAttachPreview`, off by default) attaches either the latest sliced toolpath preview or live 3D mesh preview with a localized legend and automatic text-only HTTP 400/404 vision fallback.
+- **⚡ Lazy MCP Auto-Start & Reload Safety**: Starts the local MCP server on OrcaSlicer launch when enabled, cleanly handles Windows port handoff (`SO_EXCLUSIVEADDRUSE`), and enforces UNC/size/extension validation on `gcode_path`, JSON-RPC batch caps, handler timeouts, and a user-controlled `mcp_allow_force` gate.
+- **🎨 AMS Multicolor, 3MF Plate Sorting & OpenAI Fixes**: Preserves metrics/renders across mid-print `; filament end gcode` swaps, sorts `plate_2` before `plate_10` naturally, reduces peak G-code render RAM to ~37 MB, and keeps `reasoning_effort` intact alongside `max_completion_tokens`.
 
 ---
 
 ## ✨ What's New in v3.2.0 — Visual Mesh Previews, Orientation & G-code Physics
 
-- **🖼 Pure-NumPy Orthographic Plate Preview (`render_plate_preview` MCP tool)**: Renders Top / Front / Side / Bottom PNG views directly from live active-plate meshes with color-coded bed contact (cyan), overhangs `>45°`/`>60°` (red/amber), and flat tops (green) via MCP `ImageContent` — no GUI screenshots required.
+- **🖼 Pure-NumPy Orthographic Plate Preview (`render_plate_preview` MCP tool)**: Renders `Top / Front / Side / Back / Bottom` PNG views directly from live active-plate meshes with color-coded bed contact (cyan), overhangs `>45°`/`>60°` (red/amber), and flat tops (green) via MCP `ImageContent` — no GUI screenshots required.
 - **🧭 Low-Noise Orientation Detector**: Flags parts with tilted planar faces (`5–55°`) or major avoidable `>60°` overhangs (skipping pure organic figurines) with `Place on Face (F)` / `Auto-Orient` hints and painted-support warnings.
 - **🔬 OrcaSlicer 2.5 G-code Physics Audit**: Tracks sliding-window retraction density, Silk PLA outer-wall speed variance (excluding `Overhang wall`), and linear `G1` p99 volumetric flow with multi-plate `.gcode.3mf` state resets.
 - **🛡 Hardware-Safe Limits Guard**: Blocks unintended edits to `machine_max_*` keys and extreme temperatures (`>350°C` nozzle / `>130°C` bed) without `force=true`, warns when speeds/accels exceed printer profile limits without silently clamping, and never blocks Undo or Snapshot Restore.
@@ -24,7 +33,7 @@ Interactive, **multilingual (English / Українська / Русский)** 
 
 - **🔌 Zero-Dependency Streamable HTTP MCP Server (`http://127.0.0.1:18765/mcp`)**:
   - Enable in **Settings → Local MCP Server**, copy the ready-made JSON config snippet for **Antigravity (`serverUrl`)**, **Cursor / Claude Code (`url`)**, or **Claude Desktop (`npx mcp-remote`)**, and let external AI agents inspect and control your live OrcaSlicer session.
-  - **12 MCP Tools**: `get_scene_info`, `render_plate_preview` (returns MCP `ImageContent` PNG), `get_presets`, `get_setting`, `run_preflight_check`, `get_last_slice_report`, `apply_settings` (with `force` override & hardware-limit guard), `get_custom_gcode`, `set_custom_gcode`, `undo_last_apply`, `manage_snapshots`, `show_notification`.
+  - **13 MCP Tools**: `get_scene_info`, `render_plate_preview`, `render_slice_preview` (returns MCP `ImageContent` PNGs), `get_presets`, `get_setting`, `run_preflight_check`, `get_last_slice_report`, `apply_settings` (with hardware-limit guard & `mcp_allow_force` gate), `get_custom_gcode`, `set_custom_gcode`, `undo_last_apply`, `manage_snapshots`, `show_notification`.
   - **4 MCP Resources**: `orca://scene/context`, `orca://presets/current`, `orca://preflight/scorecard`, `orca://gcode/last_slice`.
   - **Security & Safety Guardrails**: Off by default, binds strictly to `127.0.0.1`, validates `Host`/`Origin` against DNS rebinding, requires a Bearer token (auto-generated & rotatable), supports **Read-Only** / **Allow Write** / **Allow Custom G-code Write** toggles, pushes native OrcaSlicer notifications on external writes, and records every change for **1-click `↩ Undo`**.
 
@@ -96,9 +105,9 @@ orca-ai-assistant/
 │   ├── __init__.py                   # @orca.plugin entry point & stable capabilities
 │   ├── core/                         # Constants, atomic storage, schema v1-v3->v4 migration
 │   ├── providers/                    # 13+ provider registry, abortable SSE/HTTP client
-│   ├── mcp/                          # Streamable HTTP MCP server (12 tools, 4 resources, ImageContent)
+│   ├── mcp/                          # Streamable HTTP MCP server (13 tools, 4 resources, ImageContent)
 │   ├── orca_bridge/                  # Verified enums, G-code codec, presets + limits guard, numpy geometry
-│   │                                 # & orientation detector, mesh_renderer PNG, Pre-Flight, G-code physics, prompts
+│   │                                 # & orientation detector, mesh/slice PNG renderers, Pre-Flight, G-code physics
 │   ├── controller/                   # Multi-view controller, slash commands, resilient parser
 │   ├── assets/                       # Static icon.svg + locales/{ru,uk,en}.json
 │   └── ui/                           # template.html, styles.css, markdown.js, app.js

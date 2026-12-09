@@ -56,6 +56,8 @@
   "tip_auto_ctx": "Автоматично передавати 3D-геометрію, профілі та Pre-Flight у ШІ",
   "chk_include_gcode": "📜 Start/End G-code",
   "tip_include_gcode": "Додати користувацький Start/End/Layer G-code принтера та філамента до запиту в ШІ",
+  "chk_attach_preview": "🖼 Прев'ю (модель/нарізка)",
+  "tip_attach_preview": "Додавати 4-ракурсне PNG-прев'ю нарізки з підтримками (або 3D-модель, якщо ще не нарізано) у vision-чати",
   "q_full_audit": "🔍 Повний аудит",
   "q_supports": "📐 Нависання й підтримки",
   "q_strength": "💪 Міцність",

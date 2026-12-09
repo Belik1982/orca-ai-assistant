@@ -54,6 +54,7 @@ const STATE = {
     auto_attach_context: true,
     compact_context: true,
     include_custom_gcode: false,
+    attach_visual_preview: false,
     preflight_notifications: true,
     enable_slicing_audit: false,
     custom_user_instructions: "",
@@ -367,6 +368,8 @@ function populateProvidersUI() {
   if (chkAuto) chkAuto.checked = STATE.settings.auto_attach_context !== false;
   const chkGcode = document.getElementById("chkIncludeGcode");
   if (chkGcode) chkGcode.checked = !!STATE.settings.include_custom_gcode;
+  const chkPreview = document.getElementById("chkAttachPreview");
+  if (chkPreview) chkPreview.checked = !!STATE.settings.attach_visual_preview;
   const effEl = document.getElementById("chatEffortSelect");
   if (effEl) effEl.value = STATE.settings.reasoning_effort || "low";
 
@@ -773,12 +776,16 @@ function saveProviderConfig() {
 function saveQuickToggle() {
   const autoCtx = document.getElementById("chkAutoContext").checked;
   const incGcode = document.getElementById("chkIncludeGcode").checked;
+  const attPrevEl = document.getElementById("chkAttachPreview");
+  const attPrev = !!(attPrevEl && attPrevEl.checked);
   STATE.settings.auto_attach_context = autoCtx;
   STATE.settings.include_custom_gcode = incGcode;
+  STATE.settings.attach_visual_preview = attPrev;
   sendAction("save_settings", {
     settings: {
       auto_attach_context: autoCtx,
-      include_custom_gcode: incGcode
+      include_custom_gcode: incGcode,
+      attach_visual_preview: attPrev
     }
   });
 }
@@ -2521,6 +2528,8 @@ function sendMessage(overrideText, forceIncludeGcode) {
   const model = STATE.settings.model || document.getElementById("topModelSelect").value;
   const attachCtx = document.getElementById("chkAutoContext").checked;
   const includeGcode = !!(forceIncludeGcode || document.getElementById("chkIncludeGcode").checked || _mentionsCustomGcode(text));
+  const attPrevEl = document.getElementById("chkAttachPreview");
+  const attachPreview = !!(attPrevEl && attPrevEl.checked);
   const reqId = genRequestId();
 
   ACTIVE_REQUEST_ID = reqId;
@@ -2539,6 +2548,7 @@ function sendMessage(overrideText, forceIncludeGcode) {
     reasoning_effort: STATE.settings.reasoning_effort || "low",
     attach_context: attachCtx,
     include_gcode: includeGcode,
+    attach_preview: attachPreview,
     image: ATTACHED_IMAGE,
     request_id: reqId
   });

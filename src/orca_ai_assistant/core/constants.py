@@ -4,7 +4,7 @@ import os
 from typing import Any
 
 PLUGIN_ID = "orca-ai-assistant"
-PLUGIN_VERSION = "3.2.2"
+PLUGIN_VERSION = "3.3.0"
 SUPPORTED_LANGUAGES = ("ru", "uk", "en")
 MCP_DEFAULT_HOST = "127.0.0.1"
 MCP_DEFAULT_PORT = 18765
@@ -94,6 +94,7 @@ def default_settings(orca_app_info: dict[str, Any] | None = None) -> dict[str, A
         "auto_attach_context": True,
         "compact_context": True,
         "include_custom_gcode": False,
+        "attach_visual_preview": False,
         "enable_slicing_audit": False,
         "preflight_notifications": True,
         "custom_user_instructions": "",
@@ -109,4 +110,5 @@ def default_settings(orca_app_info: dict[str, Any] | None = None) -> dict[str, A
         "mcp_token": "",
         "mcp_allow_write": True,
         "mcp_allow_gcode_write": True,
+        "mcp_allow_force": False,
     }
