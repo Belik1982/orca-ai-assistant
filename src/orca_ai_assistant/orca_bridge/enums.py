@@ -110,6 +110,8 @@ SLICER_SETTINGS_I18N: list[tuple[tuple[str, str, str], list[tuple[str, str, str,
             ("fan_max_speed", "Макс. скорость обдува (%)", "Макс. швидкість обдуву (%)", "Max fan speed (%)", "filament"),
             ("fan_min_speed", "Мин. скорость обдува (%)", "Мін. швидкість обдуву (%)", "Min fan speed (%)", "filament"),
             ("overhang_fan_speed", "Обдув нависаний и мостов (%)", "Обдув нависань та мостів (%)", "Overhang fan speed (%)", "filament"),
+            ("overhang_fan_threshold", "Порог обдува нависаний", "Поріг обдуву нависань", "Overhang fan threshold", "filament"),
+            ("additional_cooling_fan_speed", "Доп. вентилятор охлаждения / Aux (%)", "Дод. вентилятор охолодження / Aux (%)", "Auxiliary cooling fan speed (%)", "filament"),
             ("close_fan_the_first_x_layers", "Отключить обдув на первых N слоях", "Вимкнути обдув на перших N шарах", "Disable fan for first N layers", "filament"),
             ("fan_cooling_layer_time", "Порог времени слоя для макс. обдува (с)", "Поріг часу шару для макс. обдуву (с)", "Fan cooling layer time threshold (s)", "filament"),
             ("slow_down_for_layer_cooling", "Замедление для охлаждения слоя (0/1)", "Уповільнення для охолодження шару (0/1)", "Slow down for layer cooling (0/1)", "filament"),
@@ -871,6 +873,84 @@ def _normalize_single_bool(token: str) -> tuple[str | None, bool]:
     return None, False
 
 
+def _normalize_single_percent(token: str) -> tuple[str | None, bool]:
+    """Normalize a single coPercent token (ensuring trailing '%')."""
+    tok = token.strip()
+    m_pct = _PERCENT_RE.match(tok)
+    if m_pct:
+        clean = f"{m_pct.group(1)}%"
+        return clean, (clean != tok)
+    if _NUMBER_RE.match(tok):
+        return f"{tok}%", True
+    return None, False
+
+
+def _normalize_single_int_percent(
+    token: str,
+    key: str,
+    lang: str,
+) -> tuple[str | None, bool, str | None]:
+    """Normalize a single 0..100 integer percentage token (stripping trailing '%')."""
+    tok = token.strip()
+    m_pct = _PERCENT_RE.match(tok)
+    num_str = m_pct.group(1) if m_pct else (tok if _NUMBER_RE.match(tok) else None)
+    if num_str is None:
+        return None, False, None
+    try:
+        num_val = float(num_str)
+    except ValueError:
+        return None, False, None
+    if num_val < 0 or num_val > 100:
+        return None, False, tr(
+            lang,
+            f"Значение '{tok}' для '{key}' вне диапазона (0..100).",
+            f"Значення '{tok}' для '{key}' поза межами (0..100).",
+            f"Value '{tok}' for '{key}' is out of range (0..100).",
+        )
+    clean = str(int(round(num_val)))
+    return clean, (clean != tok or m_pct is not None), None
+
+
+def _normalize_vector(
+    raw: str,
+    single_fn: Any,
+) -> tuple[str | None, bool, str | None]:
+    """
+    Validate and normalize a comma-separated vector element by element.
+    Returns (joined_value, any_changed, explicit_error).
+    """
+    parts = [p.strip() for p in raw.split(",")]
+    if not parts or any(p == "" for p in parts):
+        return None, False, None
+    norm_parts: list[str] = []
+    any_changed = False
+    for p in parts:
+        res = single_fn(p)
+        if len(res) == 3:
+            val, changed, err = res
+        else:
+            val, changed = res
+            err = None
+        if err:
+            return None, False, err
+        if val is None:
+            return None, False, None
+        norm_parts.append(val)
+        if changed:
+            any_changed = True
+    joined = ",".join(norm_parts)
+    return joined, (any_changed or joined != raw), None
+
+
+def _norm_note(raw: str, clean: str, lang: str) -> str:
+    return tr(
+        lang,
+        f"Нормализовано '{raw}' -> '{clean}'",
+        f"Нормалізовано '{raw}' -> '{clean}'",
+        f"Normalized '{raw}' -> '{clean}'",
+    )
+
+
 def normalize_and_validate_setting(
     key: str,
     value: Any,
@@ -911,50 +991,19 @@ def normalize_and_validate_setting(
             ),
         )
 
-    # 1. Enum validation & alias normalization
+    # 1. Enum validation & alias normalization (supports scalars and comma-separated vectors)
     if k in ENUM_VALID_VALUES:
         valid_values = ENUM_VALID_VALUES[k]
         matched, changed = _match_single_enum(k, raw, valid_values)
         if matched is not None:
-            note = (
-                tr(
-                    lang,
-                    f"Нормализовано '{raw}' -> '{matched}'",
-                    f"Нормалізовано '{raw}' -> '{matched}'",
-                    f"Normalized '{raw}' -> '{matched}'",
-                )
-                if changed
-                else None
-            )
-            return matched, note, None
+            return matched, (_norm_note(raw, matched, lang) if changed else None), None
 
-        # Multi-extruder comma-separated printer enums (e.g. z_hop_types = "Normal Lift,Normal Lift")
-        if "," in raw and normalize_setting_category(k, category) == "printer":
-            parts = [p.strip() for p in raw.split(",")]
-            norm_parts: list[str] = []
-            any_changed = False
-            all_ok = True
-            for p in parts:
-                m_part, ch_part = _match_single_enum(k, p, valid_values)
-                if m_part is None:
-                    all_ok = False
-                    break
-                norm_parts.append(m_part)
-                if ch_part:
-                    any_changed = True
-            if all_ok and norm_parts:
-                joined = ",".join(norm_parts)
-                note = (
-                    tr(
-                        lang,
-                        f"Нормализовано '{raw}' -> '{joined}'",
-                        f"Нормалізовано '{raw}' -> '{joined}'",
-                        f"Normalized '{raw}' -> '{joined}'",
-                    )
-                    if any_changed or joined != raw
-                    else None
-                )
-                return joined, note, None
+        if "," in raw:
+            joined, vec_changed, _ = _normalize_vector(
+                raw, lambda p: _match_single_enum(k, p, valid_values)
+            )
+            if joined is not None:
+                return joined, (_norm_note(raw, joined, lang) if vec_changed else None), None
 
         valid_str = ", ".join(valid_values)
         return (
@@ -968,48 +1017,16 @@ def normalize_and_validate_setting(
             ),
         )
 
-    # 2. Boolean normalization ("true"/"false"/"yes"/"no" -> "1"/"0")
+    # 2. Boolean normalization ("true"/"false"/"yes"/"no" -> "1"/"0", scalars and vectors)
     if k in BOOL_KEYS:
         norm_b, changed = _normalize_single_bool(raw)
         if norm_b is not None:
-            note = (
-                tr(
-                    lang,
-                    f"Нормализовано '{raw}' -> '{norm_b}'",
-                    f"Нормалізовано '{raw}' -> '{norm_b}'",
-                    f"Normalized '{raw}' -> '{norm_b}'",
-                )
-                if changed
-                else None
-            )
-            return norm_b, note, None
+            return norm_b, (_norm_note(raw, norm_b, lang) if changed else None), None
 
-        if "," in raw and normalize_setting_category(k, category) == "printer":
-            parts = [p.strip() for p in raw.split(",")]
-            norm_parts = []
-            any_changed = False
-            all_ok = True
-            for p in parts:
-                nb, cb = _normalize_single_bool(p)
-                if nb is None:
-                    all_ok = False
-                    break
-                norm_parts.append(nb)
-                if cb:
-                    any_changed = True
-            if all_ok and norm_parts:
-                joined = ",".join(norm_parts)
-                note = (
-                    tr(
-                        lang,
-                        f"Нормализовано '{raw}' -> '{joined}'",
-                        f"Нормалізовано '{raw}' -> '{joined}'",
-                        f"Normalized '{raw}' -> '{joined}'",
-                    )
-                    if any_changed or joined != raw
-                    else None
-                )
-                return joined, note, None
+        if "," in raw:
+            joined, vec_changed, _ = _normalize_vector(raw, _normalize_single_bool)
+            if joined is not None:
+                return joined, (_norm_note(raw, joined, lang) if vec_changed else None), None
 
         return raw, None, tr(
             lang,
@@ -1018,30 +1035,17 @@ def normalize_and_validate_setting(
             f"Invalid boolean value '{raw}' for '{k}'. Expected '1' or '0'.",
         )
 
-    # 3. coPercent normalization (ensure trailing '%')
+    # 3. coPercent normalization (ensure trailing '%', scalars and vectors)
     if k in PERCENT_KEYS:
-        m_pct = _PERCENT_RE.match(raw)
-        if m_pct:
-            clean = f"{m_pct.group(1)}%"
-            note = (
-                tr(
-                    lang,
-                    f"Нормализовано '{raw}' -> '{clean}'",
-                    f"Нормалізовано '{raw}' -> '{clean}'",
-                    f"Normalized '{raw}' -> '{clean}'",
-                )
-                if clean != raw
-                else None
-            )
-            return clean, note, None
-        if _NUMBER_RE.match(raw):
-            clean = f"{raw}%"
-            return clean, tr(
-                lang,
-                f"Добавлен '%' -> '{clean}'",
-                f"Додано '%' -> '{clean}'",
-                f"Added '%' -> '{clean}'",
-            ), None
+        clean, changed = _normalize_single_percent(raw)
+        if clean is not None:
+            return clean, (_norm_note(raw, clean, lang) if changed else None), None
+
+        if "," in raw:
+            joined, vec_changed, _ = _normalize_vector(raw, _normalize_single_percent)
+            if joined is not None:
+                return joined, (_norm_note(raw, joined, lang) if vec_changed else None), None
+
         return raw, None, tr(
             lang,
             f"Некорректное процентное значение '{raw}' для '{k}'. Ожидается формат вроде '25%'.",
@@ -1049,45 +1053,27 @@ def normalize_and_validate_setting(
             f"Invalid percentage value '{raw}' for '{k}'. Expected a value like '25%'.",
         )
 
-    # 4. Integer percentage fan keys (strip trailing '%' if provided by AI)
+    # 4. Integer percentage fan keys (strip trailing '%', enforce 0..100, scalars and vectors)
     if k in INT_PERCENT_KEYS:
-        m_pct = _PERCENT_RE.match(raw)
-        if m_pct:
-            num_str = m_pct.group(1)
-            try:
-                num_int = int(round(float(num_str)))
-                clean = str(max(0, min(100, num_int)))
-                return clean, tr(
-                    lang,
-                    f"Нормализовано '{raw}' -> '{clean}'",
-                    f"Нормалізовано '{raw}' -> '{clean}'",
-                    f"Normalized '{raw}' -> '{clean}'",
-                ), None
-            except ValueError:
-                pass
-        if _NUMBER_RE.match(raw):
-            try:
-                num_val = float(raw)
-                if num_val < 0 or num_val > 100:
-                    return raw, None, tr(
-                        lang,
-                        f"Значение '{raw}' для '{k}' вне диапазона (0..100).",
-                        f"Значення '{raw}' для '{k}' поза межами (0..100).",
-                        f"Value '{raw}' for '{k}' is out of range (0..100).",
-                    )
-                clean = str(int(round(num_val)))
-                note = (
-                    tr(
-                        lang,
-                        f"Нормализовано '{raw}' -> '{clean}'",
-                        f"Нормалізовано '{raw}' -> '{clean}'",
-                        f"Normalized '{raw}' -> '{clean}'",
-                    )
-                    if clean != raw
-                    else None
-                )
-                return clean, note, None
-            except ValueError:
-                pass
+        if "," in raw:
+            joined, vec_changed, err = _normalize_vector(
+                raw, lambda p: _normalize_single_int_percent(p, k, lang)
+            )
+            if err:
+                return raw, None, err
+            if joined is not None:
+                return joined, (_norm_note(raw, joined, lang) if vec_changed else None), None
+            return raw, None, tr(
+                lang,
+                f"Некорректное целочисленное процентное значение '{raw}' для '{k}' (0..100).",
+                f"Некоректне цілочислове відсоткове значення '{raw}' для '{k}' (0..100).",
+                f"Invalid integer percentage value '{raw}' for '{k}' (0..100).",
+            )
+
+        clean, changed, err = _normalize_single_int_percent(raw, k, lang)
+        if err:
+            return raw, None, err
+        if clean is not None:
+            return clean, (_norm_note(raw, clean, lang) if changed else None), None
 
     return raw, None, None

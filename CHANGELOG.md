@@ -1,5 +1,11 @@
 # Changelog
 
+## [3.3.2] - 2026-12-12
+### Fixed
+- **Preserved Multi-Element Preset Vector Cardinality & AMS Slot Alignment (`presets.py`)**: Fixed a critical bug on multi-variant/multi-extruder profiles (e.g., Bambu Lab P2S storing `"250,250"` or `"21,40"` per filament slot) where writing a 1-element scalar (`"240"`) could shift subsequent AMS slots inside OrcaSlicer's `CONFIG_BLOCK` (causing a downstream slot to inherit another slot's temperature/fan settings). Scalar writes now automatically expand to match the preset vector length, matching vectors pass through, mismatched lengths are rejected before `tx.commit()`, non-uniform vectors emit an expansion warning, duplicate keys in a batch are deduplicated, and a post-commit vector length check auto-reverts on drift.
+- **Preset-Scoped Reads, Full Vector Snapshots & Bed Temp Fallback (`presets.py`)**: Stopped `read_live_setting_value()` from splitting single-preset comma values on `slot_idx`, updated `_extract_value_str()` to join full list/tuple vectors (`[21, 40]` -> `"21,40"`) so Preset Snapshots and Undo never drop secondary nozzle/extruder elements, marked `full_config_value` filament fallback rollback as ambiguous, and fixed `_pick_bed_temp_for_plate()` treating `"0,0"` as non-zero.
+- **Category-Agnostic Vector Validation & Multi-Element Limits Guard (`enums.py`, `presets.py`)**: Enabled comma-separated vector validation in `normalize_and_validate_setting()` across all preset categories (`ENUM_VALID_VALUES`, `BOOL_KEYS`, `PERCENT_KEYS`, and `INT_PERCENT_KEYS` enforcing `0..100` per element), added `additional_cooling_fan_speed` and `overhang_fan_threshold` to `SLICER_SETTINGS_I18N`, and updated `enforce_limits` to check every numeric element in a vector (`_parse_all_floats()`).
+
 ## [3.3.1] - 2026-12-09
 ### Fixed
 - **Eliminated Repeated Per-Slice `fs_read` Permission Popups (`__init__.py`, `controller.py`)**: Declared a one-time folder-level `fs_read` tree-grant (`.../orcaslicer_model/*`) in `orca.request_permissions(...)` using zero-I/O environment resolution (never triggering `tempfile` write probes), so users approve access once instead of on every slice, plus graceful session-level backoff if read permission is explicitly denied.

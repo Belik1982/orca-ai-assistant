@@ -2397,14 +2397,14 @@ console.log("MARKDOWN_JS_OK");
             self.assertEqual(len(res2["errors"]), 2)
             self.assertEqual(env.filament_slots[1]["nozzle_temperature"], "215")
 
-            # 3) force=True permits protected key override
+            # 3) force=True permits protected key override (preserving 2-element vector cardinality)
             res3 = ctrl.apply_changes_sync(
                 [{"key": "machine_max_speed_x", "value": "350", "category": "printer"}],
                 source="mcp",
                 force=True,
             )
             self.assertTrue(res3["ok"])
-            self.assertEqual(env.printer_values["machine_max_speed_x"], "350")
+            self.assertEqual(env.printer_values["machine_max_speed_x"], "350,350")
 
             # 4) Undo bypasses hardware limit guards cleanly
             undo_res = ctrl.undo_apply_sync(res3["record_id"])
@@ -3552,6 +3552,167 @@ G1 E-0.8 F2100
         self.assertNotIn("max_tokens", retry_calls[1])
         self.assertIn("max_completion_tokens", retry_calls[1])
         self.assertEqual(retry_calls[1].get("reasoning_effort"), "high")
+
+    def test_vector_cardinality_preservation_and_validation(self) -> None:
+        from orca_ai_assistant.orca_bridge.presets import _pick_bed_temp_for_plate
+
+        env = FakeOrcaEnvironment()
+        # Simulate Bambu Lab P2S 5-slot AMS where Slots 2 & 4 share PETG preset with 2-element vectors
+        petg_shared = {
+            "filament_type": "PETG",
+            "filament_vendor": "SUNLU",
+            "nozzle_temperature": "250,250",
+            "nozzle_temperature_initial_layer": "255,245",
+            "hot_plate_temp": "70",
+            "textured_plate_temp": "70",
+            "cool_plate_temp": "0,0",
+            "eng_plate_temp": "70",
+            "filament_flow_ratio": "0.96,0.96",
+            "filament_max_volumetric_speed": [21, 40],
+            "enable_pressure_advance": "1,1",
+            "pressure_advance": "0.038,0.038",
+            "fan_min_speed": "30,30",
+            "fan_max_speed": "60,60",
+            "overhang_fan_threshold": "25%",
+            "additional_cooling_fan_speed": "0",
+            "close_fan_the_first_x_layers": "3",
+            "slow_down_for_layer_cooling": "1",
+        }
+        s1 = dict(env.filament_slots[1])
+        s3 = dict(env.filament_slots[3])
+        env.filament_slots.clear()
+        env.filament_slots.update({
+            1: s1,
+            2: dict(petg_shared),
+            3: s3,
+            4: dict(petg_shared),
+            5: {
+                "filament_type": "PLA",
+                "filament_vendor": "SUNLU",
+                "nozzle_temperature": "230,230",
+                "nozzle_temperature_initial_layer": "230,230",
+                "hot_plate_temp": "55",
+                "textured_plate_temp": "55",
+                "cool_plate_temp": "35",
+                "eng_plate_temp": "55",
+                "filament_flow_ratio": "0.98,0.98",
+                "filament_max_volumetric_speed": "12,12",
+                "enable_pressure_advance": "1,1",
+                "pressure_advance": "0,0",
+                "fan_min_speed": "100,100",
+                "fan_max_speed": "100,100",
+                "close_fan_the_first_x_layers": "1",
+                "slow_down_for_layer_cooling": "1",
+            },
+        })
+        env.filament_names = [
+            "SUNLU PLA BASIC GEN2",
+            "SUNLU PETG BASIC GEN2",
+            "SUNLU PLA BASIC GEN2",
+            "SUNLU PETG BASIC GEN2",
+            "SUNLU PLA PLUS SILK",
+        ]
+        env.printer_values["printable_area"] = "0x0,256x0,256x256,0x256"
+
+        # 1. Category auto-resolution & enum/bool/percent/int_percent vector normalization
+        self.assertEqual(normalize_setting_category("additional_cooling_fan_speed"), "filament")
+        self.assertEqual(normalize_setting_category("overhang_fan_threshold"), "filament")
+
+        v_fan, _, err_fan = normalize_and_validate_setting("fan_max_speed", "60%,60%", "filament", "en")
+        self.assertIsNone(err_fan)
+        self.assertEqual(v_fan, "60,60")
+
+        _, _, err_fan_bad = normalize_and_validate_setting("fan_max_speed", "60,150", "filament", "en")
+        self.assertIsNotNone(err_fan_bad)
+
+        v_pct, _, err_pct = normalize_and_validate_setting("infill_wall_overlap", "10,10", "process", "en")
+        self.assertIsNone(err_pct)
+        self.assertEqual(v_pct, "10%,10%")
+
+        v_bool, _, err_bool = normalize_and_validate_setting("enable_pressure_advance", "true, false", "filament", "en")
+        self.assertIsNone(err_bool)
+        self.assertEqual(v_bool, "1,0")
+
+        self.assertEqual(_pick_bed_temp_for_plate("Unknown Plate", "70", "", "", "0,0"), "70")
+
+        with mock.patch("orca_ai_assistant.orca_bridge.presets.orca", env.orca):
+            # 2. Reading slot=2 / slot=4 never splits single-preset comma/list values by slot index
+            self.assertEqual(read_live_setting_value("filament_max_volumetric_speed", "filament", slot=2), "21,40")
+            self.assertEqual(read_live_setting_value("nozzle_temperature", "filament", slot=4), "250,250")
+
+            # 3. Scalar write ("240") expands to "240,240" and records full "250,250" rollback
+            res_scalar = apply_settings_to_orcaslicer(
+                [
+                    {"category": "filament", "slot": 4, "key": "nozzle_temperature", "value": "240"},
+                    {"category": "filament", "slot": 4, "key": "enable_pressure_advance", "value": "1"},
+                ],
+                lang="en",
+            )
+            self.assertTrue(res_scalar["ok"], res_scalar)
+            self.assertEqual(env.filament_slots[4]["nozzle_temperature"], "240,240")
+            self.assertEqual(env.filament_slots[4]["enable_pressure_advance"], "1,1")
+            self.assertEqual(res_scalar["applied"][0]["value"], "240,240")
+            self.assertEqual(res_scalar["rollback_changes"][0]["value"], "250,250")
+            self.assertEqual(res_scalar["rollback_changes"][1]["value"], "1,1")
+
+            # 4. Undo of vector rollback values ("250,250", "1,1") succeeds cleanly
+            res_undo = apply_settings_to_orcaslicer(res_scalar["rollback_changes"], lang="en", enforce_limits=True, force=True)
+            self.assertTrue(res_undo["ok"], res_undo)
+            self.assertEqual(env.filament_slots[4]["nozzle_temperature"], "250,250")
+            self.assertEqual(env.filament_slots[4]["enable_pressure_advance"], "1,1")
+
+            # 5. Exact 2-element write passes through unchanged
+            res_pair = apply_settings_to_orcaslicer(
+                [{"category": "filament", "slot": 4, "key": "nozzle_temperature", "value": "240,245"}],
+                lang="en",
+            )
+            self.assertTrue(res_pair["ok"], res_pair)
+            self.assertEqual(env.filament_slots[4]["nozzle_temperature"], "240,245")
+
+            # 6. Mismatched length (3 elements when preset expects 2) is rejected before tx.set()
+            before_calls = len(env.filament_editor.begin_calls)
+            res_bad_len = apply_settings_to_orcaslicer(
+                [{"category": "filament", "slot": 4, "key": "nozzle_temperature", "value": "240,245,250"}],
+                lang="en",
+            )
+            self.assertFalse(res_bad_len["ok"])
+            self.assertEqual(len(env.filament_editor.begin_calls), before_calls)
+            self.assertEqual(env.filament_slots[4]["nozzle_temperature"], "240,245")
+
+            # 7. enforce_limits checks ALL vector elements (e.g. "240,500" and "nil,500")
+            for bad_temp in ("240,500", "nil,500"):
+                res_lim = apply_settings_to_orcaslicer(
+                    [{"category": "filament", "slot": 4, "key": "nozzle_temperature", "value": bad_temp}],
+                    lang="en",
+                    enforce_limits=True,
+                )
+                self.assertFalse(res_lim["ok"])
+                self.assertTrue(any("350" in e for e in res_lim["errors"]), res_lim["errors"])
+
+            # 8. Non-vector comma key (printable_area) is NOT mangled or rejected as mismatched vector
+            res_area = apply_settings_to_orcaslicer(
+                [{"category": "printer", "key": "printable_area", "value": "0x0,300x0,300x300,0x300"}],
+                lang="en",
+            )
+            self.assertTrue(res_area["ok"], res_area)
+            self.assertEqual(env.printer_values["printable_area"], "0x0,300x0,300x300,0x300")
+
+            # 9. Non-uniform vector ("21,40"): snapshot capture & restore preserves "21,40"; scalar warns
+            snap = capture_full_preset_snapshot("en")
+            slot2_mvs = [c for c in snap["changes"] if c.get("slot") == 2 and c.get("key") == "filament_max_volumetric_speed"]
+            self.assertEqual(slot2_mvs[0]["value"], "21,40")
+
+            res_mvs_scalar = apply_settings_to_orcaslicer(
+                [{"category": "filament", "slot": 2, "key": "filament_max_volumetric_speed", "value": "18"}],
+                lang="en",
+            )
+            self.assertTrue(res_mvs_scalar["ok"], res_mvs_scalar)
+            self.assertEqual(env.filament_slots[2]["filament_max_volumetric_speed"], "18,18")
+            self.assertTrue(any("21,40" in w for w in res_mvs_scalar["warnings"]), res_mvs_scalar["warnings"])
+
+            res_restore = apply_settings_to_orcaslicer(res_mvs_scalar["rollback_changes"], lang="en", enforce_limits=True, force=True)
+            self.assertTrue(res_restore["ok"], res_restore)
+            self.assertEqual(env.filament_slots[2]["filament_max_volumetric_speed"], "21,40")
 
 
 if __name__ == "__main__":

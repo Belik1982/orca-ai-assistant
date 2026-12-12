@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import datetime as dt
+import re
 from typing import Any
 
 from ..core.constants import norm_lang, tr
 from .enums import (
     CUSTOM_GCODE_KEYS,
+    ENUM_VALID_VALUES,
     FLAT_SETTING_INFO,
     SLICER_SETTINGS_I18N,
+    _match_single_enum,
     normalize_and_validate_setting,
     normalize_setting_category,
 )
@@ -25,8 +28,12 @@ except Exception:
     orca = None  # type: ignore
 
 
-def _extract_value_str(val: Any, slot_idx: int = 0) -> str:
-    """Extract a clean scalar string from an OrcaSlicer config value."""
+def _extract_value_str(val: Any, slot_idx: int | None = None) -> str:
+    """
+    Extract a string from an OrcaSlicer config value.
+    When slot_idx is None (single-preset scope), preserves full comma-separated vectors
+    instead of truncating list/tuple values to element 0.
+    """
     if val is None:
         return ""
     if isinstance(val, bool):
@@ -34,11 +41,11 @@ def _extract_value_str(val: Any, slot_idx: int = 0) -> str:
     if isinstance(val, (list, tuple)):
         if not val:
             return ""
-        idx = slot_idx if 0 <= slot_idx < len(val) else 0
-        elem = val[idx]
-        if isinstance(elem, bool):
-            return "1" if elem else "0"
-        return str(elem)
+        if slot_idx is not None:
+            idx = slot_idx if 0 <= slot_idx < len(val) else 0
+            elem = val[idx]
+            return ("1" if elem else "0") if isinstance(elem, bool) else str(elem)
+        return ",".join(("1" if e else "0") if isinstance(e, bool) else str(e) for e in val)
     return str(val)
 
 
@@ -73,6 +80,46 @@ def _get_preset_bundle() -> Any:
         return None
 
 
+def _read_raw_preset_value(
+    key: str,
+    category: str = "",
+    slot: int = 1,
+    bundle: Any = None,
+) -> tuple[str, bool]:
+    """
+    Read a setting strictly from the targeted preset object (without falling back
+    to bundle.full_config_value). Returns (value_str, found_on_preset).
+    """
+    b = bundle if bundle is not None else _get_preset_bundle()
+    if b is None:
+        return "", False
+
+    k = str(key or "").strip()
+    if not k:
+        return "", False
+
+    cat = normalize_setting_category(k, category)
+    is_gcode = k in CUSTOM_GCODE_KEYS
+    raw: Any = None
+
+    try:
+        if cat == "filament":
+            slot_idx = max(0, int(slot or 1) - 1)
+            fil_presets = list(b.current_filament_presets() or [])
+            if slot_idx < len(fil_presets) and fil_presets[slot_idx] is not None:
+                raw = _safe_preset_config_value(fil_presets[slot_idx], k)
+        elif cat == "printer":
+            raw = _safe_preset_config_value(b.current_printer_preset(), k)
+        else:
+            raw = _safe_preset_config_value(b.current_process_preset(), k)
+    except Exception:
+        raw = None
+
+    if raw is None:
+        return "", False
+    return (_decode_gcode_value(k, raw) if is_gcode else _extract_value_str(raw)), True
+
+
 def read_live_setting_value(key: str, category: str = "", slot: int = 1) -> str:
     """
     Read the live value of any OrcaSlicer setting (including multi-slot filament
@@ -87,69 +134,31 @@ def read_live_setting_value(key: str, category: str = "", slot: int = 1) -> str:
 
     cat = normalize_setting_category(k, category)
     is_gcode = k in CUSTOM_GCODE_KEYS
-    raw: Any = None
+
+    # Preset-scoped values are NEVER split on ',' because commas represent
+    # per-nozzle/extruder vector elements (e.g. "21,40"), not AMS slots.
+    preset_val, from_preset = _read_raw_preset_value(k, cat, slot, bundle=bundle)
+    if from_preset:
+        return preset_val
 
     try:
-        if cat == "filament":
-            slot_idx = max(0, int(slot or 1) - 1)
-            try:
-                fil_presets = list(bundle.current_filament_presets() or [])
-                if slot_idx < len(fil_presets) and fil_presets[slot_idx] is not None:
-                    raw = _safe_preset_config_value(fil_presets[slot_idx], k)
-            except Exception:
-                raw = None
-            if raw is None:
-                try:
-                    raw = bundle.full_config_value(k)
-                except Exception:
-                    raw = None
-            if raw is None:
-                return ""
-            if is_gcode:
-                return _decode_gcode_value(k, raw)
-            # full_config_value() for filament vectors can serialize multiple slots separated by ',' or ';'
-            val_s = _extract_value_str(raw, slot_idx)
-            if isinstance(raw, str) and not is_gcode:
-                # If raw came from preset.config_value(k), it is a single-slot value.
-                # If it looks like multi-slot comma/semicolon list and slot_idx matches, split safely.
-                if "," in val_s and not val_s.startswith('"'):
-                    parts = [p.strip() for p in val_s.split(",")]
-                    if slot_idx < len(parts):
-                        return parts[slot_idx]
-                    return parts[0]
-            return val_s
-
-        if cat == "printer":
-            try:
-                pr = bundle.current_printer_preset()
-                raw = _safe_preset_config_value(pr, k)
-            except Exception:
-                raw = None
-            if raw is None:
-                try:
-                    raw = bundle.full_config_value(k)
-                except Exception:
-                    raw = None
-            if raw is None:
-                return ""
-            return _decode_gcode_value(k, raw) if is_gcode else _extract_value_str(raw)
-
-        # process
-        try:
-            proc = bundle.current_process_preset()
-            raw = _safe_preset_config_value(proc, k)
-        except Exception:
-            raw = None
-        if raw is None:
-            try:
-                raw = bundle.full_config_value(k)
-            except Exception:
-                raw = None
-        if raw is None:
-            return ""
-        return _decode_gcode_value(k, raw) if is_gcode else _extract_value_str(raw)
+        raw = bundle.full_config_value(k)
     except Exception:
+        raw = None
+    if raw is None:
         return ""
+    if is_gcode:
+        return _decode_gcode_value(k, raw)
+
+    if cat == "filament":
+        slot_idx = max(0, int(slot or 1) - 1)
+        val_s = _extract_value_str(raw, slot_idx)
+        if isinstance(raw, str) and "," in val_s and not val_s.startswith('"'):
+            parts = [p.strip() for p in val_s.split(",")]
+            return parts[slot_idx] if slot_idx < len(parts) else parts[0]
+        return val_s
+
+    return _extract_value_str(raw)
 
 
 def _read_connected_printer() -> dict[str, Any] | None:
@@ -278,7 +287,7 @@ def _pick_bed_temp_for_plate(bed_type: str, hot: str, textured: str, eng: str, c
     if ("high" in bt or "hot" in bt or "smooth" in bt) and hot:
         return hot
     for candidate in (textured, hot, eng, cool):
-        if candidate and candidate != "0":
+        if candidate and (_parse_first_float(candidate) or 0.0) > 0.0:
             return candidate
     return hot or textured or eng or cool or ""
 
@@ -354,7 +363,7 @@ def inspect_slicer_presets(lang: str = "ru", include_gcode: bool = True) -> dict
                         raw_val = bundle.full_config_value(key)
                     except Exception:
                         raw_val = None
-                    val_str = _extract_value_str(raw_val)
+                    val_str = _extract_value_str(raw_val, 0 if category == "filament" else None)
                     # If full_config_value returned multi-slot list string for filament, extract slot 1
                     if category == "filament" and "," in val_str and not val_str.startswith('"'):
                         val_str = val_str.split(",", 1)[0].strip()
@@ -548,32 +557,138 @@ _BED_TEMP_KEYS: frozenset[str] = frozenset({
 })
 
 
-def _parse_first_float(raw: Any) -> float | None:
+def _parse_all_floats(raw: Any) -> list[float]:
+    """Parse all numeric tokens from a scalar, list/tuple, or comma/semicolon-separated vector."""
     if raw is None:
-        return None
-    if isinstance(raw, (list, tuple)):
-        if not raw:
-            return None
-        raw = raw[0]
-    s = str(raw).strip()
-    if not s:
-        return None
-    if "," in s or ";" in s:
+        return []
+    tokens: list[str] = []
+    items = list(raw) if isinstance(raw, (list, tuple)) else [raw]
+    for item in items:
+        s = str(item).strip()
+        if not s:
+            continue
         for part in s.replace(";", ",").split(","):
             tok = part.strip().strip('"').strip("'")
-            if tok and tok.lower() != "nil":
-                s = tok
-                break
-        else:
-            return None
+            if tok:
+                tokens.append(tok)
+
+    out: list[float] = []
+    for tok in tokens:
+        if tok.lower() == "nil":
+            continue
+        if tok.endswith("%"):
+            tok = tok[:-1].strip()
+        try:
+            out.append(float(tok))
+        except ValueError:
+            continue
+    return out
+
+
+def _parse_first_float(raw: Any) -> float | None:
+    nums = _parse_all_floats(raw)
+    return nums[0] if nums else None
+
+
+_NON_VECTOR_COMMA_KEYS: frozenset[str] = frozenset({
+    "printable_area",
+    "bed_exclude_area",
+    "thumbnails",
+    "extruder_offset",
+    "compatible_printers",
+    "compatible_prints",
+    "compatible_printers_condition",
+    "compatible_prints_condition",
+    "notes",
+    "filament_notes",
+    "machine_notes",
+    "print_notes",
+    "bed_custom_texture",
+    "bed_custom_model",
+    "filament_vendor",
+    "filament_settings_id",
+    "filament_colour",
+    "extruder_colour",
+})
+
+_VECTOR_SCALAR_TOKEN_RE = re.compile(
+    r"^(?:[+-]?(?:\d+(?:\.\d+)?|\.\d+)%?|nil|true|false)$",
+    re.IGNORECASE,
+)
+
+
+def _align_vector_cardinality(
+    key: str,
+    wire_val: str,
+    raw_preset_val: str,
+    lang: str = "en",
+) -> tuple[str, str | None, str | None, int]:
+    """
+    Preserve OrcaSlicer multi-element preset vector cardinality (e.g. Standard vs High-Flow
+    filament/extruder variants like "250,250" or "21,40").
+
+    Writing a 1-element scalar over a 2-element filament vector can shift subsequent AMS slots
+    inside OrcaSlicer's CONFIG_BLOCK generation. Returns:
+        (aligned_val, warning_note, error_msg, expected_len)
+    """
+    if (
+        not raw_preset_val
+        or key in CUSTOM_GCODE_KEYS
+        or key in _NON_VECTOR_COMMA_KEYS
+        or "," not in raw_preset_val
+        or raw_preset_val.lstrip().startswith('"')
+    ):
+        return wire_val, None, None, 0
+
+    prev_parts = [p.strip() for p in raw_preset_val.split(",")]
+    expected_len = len(prev_parts)
+    if expected_len < 2 or any(p == "" for p in prev_parts):
+        return wire_val, None, None, 0
+
+    # Ensure previous value is genuinely a multi-element scalar/enum vector (not coordinates or prose)
+    if key in ENUM_VALID_VALUES:
+        valid_vals = ENUM_VALID_VALUES[key]
+        is_vec = all(
+            p.lower() == "nil" or _match_single_enum(key, p, valid_vals)[0] is not None
+            for p in prev_parts
+        )
     else:
-        s = s.strip('"').strip("'")
-    if s.endswith("%"):
-        s = s[:-1].strip()
-    try:
-        return float(s)
-    except ValueError:
-        return None
+        is_vec = all(_VECTOR_SCALAR_TOKEN_RE.match(p) for p in prev_parts)
+
+    if not is_vec:
+        return wire_val, None, None, 0
+
+    new_parts = [p.strip() for p in wire_val.split(",")]
+    if any(p == "" for p in new_parts):
+        return wire_val, None, tr(
+            lang,
+            f"Некорректный пустой элемент вектора '{wire_val}' для '{key}' (ожидается {expected_len}).",
+            f"Некоректний порожній елемент вектора '{wire_val}' для '{key}' (очікується {expected_len}).",
+            f"Invalid empty vector element '{wire_val}' for '{key}' (expected {expected_len}).",
+        ), expected_len
+
+    m = len(new_parts)
+    if m == expected_len:
+        return ",".join(new_parts), None, None, expected_len
+
+    if m == 1:
+        replicated = ",".join([new_parts[0]] * expected_len)
+        warn: str | None = None
+        if len(set(prev_parts)) > 1:
+            warn = tr(
+                lang,
+                f"Пресет хранит {expected_len} варианта ({raw_preset_val}); значение размножено до '{replicated}'.",
+                f"Пресет зберігає {expected_len} варіанти ({raw_preset_val}); значення розмножено до '{replicated}'.",
+                f"Preset stores {expected_len} extruder/nozzle variants ({raw_preset_val}); expanded to '{replicated}'.",
+            )
+        return replicated, warn, None, expected_len
+
+    return wire_val, None, tr(
+        lang,
+        f"Несовпадение длины вектора для '{key}': передано {m} ({wire_val}), в пресете {expected_len} ({raw_preset_val}).",
+        f"Невідповідність довжини вектора для '{key}': передано {m} ({wire_val}), у пресеті {expected_len} ({raw_preset_val}).",
+        f"Vector length mismatch for '{key}': got {m} element(s) ('{wire_val}'), expected {expected_len} ('{raw_preset_val}').",
+    ), expected_len
 
 
 def read_machine_limits() -> dict[str, Any]:
@@ -708,67 +823,107 @@ def apply_settings_to_orcaslicer(
                 continue
             if note:
                 warnings.append(f"{key}: {note}")
-            if enforce_limits:
-                num_val = _parse_first_float(norm_val)
-                if num_val is not None:
-                    if not force:
-                        if key in _NOZZLE_TEMP_KEYS and (num_val > 350.0 or num_val < 0.0):
-                            errors.append(tr(
-                                l,
-                                f"{key}: экстремальная температура сопла ({num_val:g}°C, допустимо 0–350°C без force=true).",
-                                f"{key}: екстремальна температура сопла ({num_val:g}°C, допустимо 0–350°C без force=true).",
-                                f"{key}: extreme nozzle temperature ({num_val:g}°C, safe limit 0–350°C without force=true).",
-                            ))
-                            continue
-                        if key in _BED_TEMP_KEYS and (num_val > 130.0 or num_val < 0.0):
-                            errors.append(tr(
-                                l,
-                                f"{key}: экстремальная температура стола ({num_val:g}°C, допустимо 0–130°C без force=true).",
-                                f"{key}: екстремальна температура столу ({num_val:g}°C, допустимо 0–130°C без force=true).",
-                                f"{key}: extreme bed temperature ({num_val:g}°C, safe limit 0–130°C without force=true).",
-                            ))
-                            continue
-                    max_sp = limits.get("max_speed_xy")
-                    if key in _SPEED_GUARD_KEYS and max_sp is not None and num_val > max_sp:
-                        warnings.append(tr(
-                            l,
-                            f"{key}: {num_val:g} мм/с превышает лимит профиля принтера ({max_sp:g} мм/с).",
-                            f"{key}: {num_val:g} мм/с перевищує ліміт профілю принтера ({max_sp:g} мм/с).",
-                            f"{key}: {num_val:g} mm/s exceeds printer profile XY limit ({max_sp:g} mm/s).",
-                        ))
-                    max_ac = limits.get("max_accel_xy")
-                    if key in _ACCEL_GUARD_KEYS and max_ac is not None and num_val > max_ac:
-                        warnings.append(tr(
-                            l,
-                            f"{key}: {num_val:g} мм/с² превышает лимит ускорения принтера ({max_ac:g} мм/с²).",
-                            f"{key}: {num_val:g} мм/с² перевищує ліміт прискорення принтера ({max_ac:g} мм/с²).",
-                            f"{key}: {num_val:g} mm/s² exceeds printer profile acceleration limit ({max_ac:g} mm/s²).",
-                        ))
-                    if key in _NOZZLE_TEMP_KEYS:
-                        rng_map = limits.get("slot_temp_ranges") or {}
-                        t_lo, t_hi = rng_map.get(slot_num, (None, None))
-                        if (t_lo is not None and num_val < t_lo) or (t_hi is not None and num_val > t_hi):
-                            warnings.append(tr(
-                                l,
-                                f"{key} (Slot {slot_num}): {num_val:g}°C вне рекомендованного диапазона филамента ({t_lo or '?'}–{t_hi or '?'}°C).",
-                                f"{key} (Slot {slot_num}): {num_val:g}°C поза рекомендованим діапазоном філаменту ({t_lo or '?'}–{t_hi or '?'}°C).",
-                                f"{key} (Slot {slot_num}): {num_val:g}°C is outside filament recommended range ({t_lo or '?'}–{t_hi or '?'}°C).",
-                            ))
             wire_val = norm_val
             display_val = norm_val
 
-        prev_val = read_live_setting_value(key, cat, slot=slot_num if slot_num > 0 else 1)
+        read_slot = slot_num if slot_num > 0 else 1
+        raw_preset_val, from_preset = _read_raw_preset_value(key, cat, read_slot)
+        expected_vec_len = 0
 
-        by_target.setdefault((cat, slot_num), []).append({
-            "category": cat,
-            "slot": slot_num,
-            "key": key,
-            "label": label,
-            "wire_val": wire_val,
-            "display_val": display_val,
-            "prev_val": prev_val,
-            "is_gcode": is_gcode,
-        })
+        if not is_gcode and from_preset:
+            aligned_val, vec_warn, vec_err, expected_vec_len = _align_vector_cardinality(
+                key, wire_val, raw_preset_val, lang=l
+            )
+            if vec_err:
+                errors.append(vec_err)
+                continue
+            if vec_warn:
+                warnings.append(f"{key}: {vec_warn}")
+            wire_val = aligned_val
+            display_val = aligned_val
+
+        if not is_gcode and enforce_limits:
+            nums = _parse_all_floats(wire_val)
+            blocked_by_limit = False
+            for num_val in nums:
+                if not force:
+                    if key in _NOZZLE_TEMP_KEYS and (num_val > 350.0 or num_val < 0.0):
+                        errors.append(tr(
+                            l,
+                            f"{key}: экстремальная температура сопла ({num_val:g}°C, допустимо 0–350°C без force=true).",
+                            f"{key}: екстремальна температура сопла ({num_val:g}°C, допустимо 0–350°C без force=true).",
+                            f"{key}: extreme nozzle temperature ({num_val:g}°C, safe limit 0–350°C without force=true).",
+                        ))
+                        blocked_by_limit = True
+                        break
+                    if key in _BED_TEMP_KEYS and (num_val > 130.0 or num_val < 0.0):
+                        errors.append(tr(
+                            l,
+                            f"{key}: экстремальная температура стола ({num_val:g}°C, допустимо 0–130°C без force=true).",
+                            f"{key}: екстремальна температура столу ({num_val:g}°C, допустимо 0–130°C без force=true).",
+                            f"{key}: extreme bed temperature ({num_val:g}°C, safe limit 0–130°C without force=true).",
+                        ))
+                        blocked_by_limit = True
+                        break
+                max_sp = limits.get("max_speed_xy")
+                if key in _SPEED_GUARD_KEYS and max_sp is not None and num_val > max_sp:
+                    warnings.append(tr(
+                        l,
+                        f"{key}: {num_val:g} мм/с превышает лимит профиля принтера ({max_sp:g} мм/с).",
+                        f"{key}: {num_val:g} мм/с перевищує ліміт профілю принтера ({max_sp:g} мм/с).",
+                        f"{key}: {num_val:g} mm/s exceeds printer profile XY limit ({max_sp:g} mm/s).",
+                    ))
+                max_ac = limits.get("max_accel_xy")
+                if key in _ACCEL_GUARD_KEYS and max_ac is not None and num_val > max_ac:
+                    warnings.append(tr(
+                        l,
+                        f"{key}: {num_val:g} мм/с² превышает лимит ускорения принтера ({max_ac:g} мм/с²).",
+                        f"{key}: {num_val:g} мм/с² перевищує ліміт прискорення принтера ({max_ac:g} мм/с²).",
+                        f"{key}: {num_val:g} mm/s² exceeds printer profile acceleration limit ({max_ac:g} mm/s²).",
+                    ))
+                if key in _NOZZLE_TEMP_KEYS:
+                    rng_map = limits.get("slot_temp_ranges") or {}
+                    t_lo, t_hi = rng_map.get(slot_num, (None, None))
+                    if (t_lo is not None and num_val < t_lo) or (t_hi is not None and num_val > t_hi):
+                        warnings.append(tr(
+                            l,
+                            f"{key} (Slot {slot_num}): {num_val:g}°C вне рекомендованного диапазона филамента ({t_lo or '?'}–{t_hi or '?'}°C).",
+                            f"{key} (Slot {slot_num}): {num_val:g}°C поза рекомендованим діапазоном філаменту ({t_lo or '?'}–{t_hi or '?'}°C).",
+                            f"{key} (Slot {slot_num}): {num_val:g}°C is outside filament recommended range ({t_lo or '?'}–{t_hi or '?'}°C).",
+                        ))
+            if blocked_by_limit:
+                continue
+
+        if from_preset:
+            prev_val = raw_preset_val
+        elif cat == "filament":
+            # full_config_value fallback for filament uses flat n_slots*n_variants stride;
+            # never record an ambiguous multi-slot value into rollback_changes.
+            prev_val = ""
+        else:
+            prev_val = read_live_setting_value(key, cat, 1)
+
+        target_items = by_target.setdefault((cat, slot_num), [])
+        replaced = False
+        for existing in target_items:
+            if existing["key"] == key:
+                existing["label"] = label
+                existing["wire_val"] = wire_val
+                existing["display_val"] = display_val
+                replaced = True
+                break
+        if not replaced:
+            target_items.append({
+                "category": cat,
+                "slot": slot_num,
+                "key": key,
+                "label": label,
+                "wire_val": wire_val,
+                "display_val": display_val,
+                "prev_val": prev_val,
+                "is_gcode": is_gcode,
+                "expected_vec_len": expected_vec_len,
+            })
 
     if not by_target:
         return {
@@ -816,6 +971,31 @@ def apply_settings_to_orcaslicer(
                 rb["slot"] = item["slot"]
             rollback_changes.append(rb)
 
+    def _verify_and_record(editor_obj: Any, cat_name: str, slot_idx: int, item: dict[str, Any]) -> None:
+        exp_len = int(item.get("expected_vec_len") or 0)
+        if exp_len >= 2 and not item["is_gcode"]:
+            post_val, post_ok = _read_raw_preset_value(
+                item["key"], cat_name, slot_idx if slot_idx > 0 else 1
+            )
+            if post_ok and post_val:
+                actual_len = len(post_val.split(","))
+                if actual_len != exp_len:
+                    if item["prev_val"] != "":
+                        try:
+                            tx_rb = editor_obj.begin_update(slot_idx) if cat_name == "filament" else editor_obj.begin_update()
+                            tx_rb.set(item["key"], item["prev_val"])
+                            tx_rb.commit()
+                        except Exception:
+                            pass
+                    errors.append(tr(
+                        l,
+                        f"{item['key']}: кардинальность вектора после записи изменилась ({actual_len} != {exp_len}, значение '{post_val}'); выполнен откат.",
+                        f"{item['key']}: кардинальність вектора після запису змінилася ({actual_len} != {exp_len}, значення '{post_val}'); виконано відкат.",
+                        f"{item['key']}: post-commit vector length changed ({actual_len} != {exp_len}, got '{post_val}'); reverted.",
+                    ))
+                    return
+        _record_success(item)
+
     for (cat, slot_num), items in by_target.items():
         editor = getattr(host_preset, cat, None)
         if editor is None:
@@ -834,7 +1014,7 @@ def apply_settings_to_orcaslicer(
                 tx.set(item["key"], item["wire_val"])
             tx.commit()
             for item in items:
-                _record_success(item)
+                _verify_and_record(editor, cat, slot_num, item)
             continue
         except Exception as batch_exc:
             if len(items) == 1:
@@ -854,7 +1034,7 @@ def apply_settings_to_orcaslicer(
                     tx_single = editor.begin_update(slot_num) if cat == "filament" else editor.begin_update()
                     tx_single.set(item["key"], item["wire_val"])
                     tx_single.commit()
-                    _record_success(item)
+                    _verify_and_record(editor, cat, slot_num, item)
                 except Exception as key_exc:
                     errors.append(f"{item['key']} = {item['display_val']}: {key_exc}")
 
