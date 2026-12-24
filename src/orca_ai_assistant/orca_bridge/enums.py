@@ -821,6 +821,20 @@ _NUMBER_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$")
 _PERCENT_RE = re.compile(r"^([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*%$")
 
 
+def bed_temp_key(bed_type: str) -> str:
+    """Filament setting that holds the bed temperature for the given `curr_bed_type`."""
+    bt = (bed_type or "").lower()
+    if "supertack" in bt:
+        return "supertack_plate_temp"
+    if "textured" in bt:
+        return "textured_cool_plate_temp" if "cool" in bt else "textured_plate_temp"
+    if "cool" in bt:
+        return "cool_plate_temp"
+    if "eng" in bt:
+        return "eng_plate_temp"
+    return "hot_plate_temp"
+
+
 def normalize_setting_category(key: str, raw_cat: str = "") -> str:
     """Resolve canonical OrcaSlicer preset category ('process', 'filament', or 'printer')."""
     k = str(key or "").strip()

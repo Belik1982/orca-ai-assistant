@@ -15,7 +15,7 @@ _ORCA_HOST_LOCK = threading.RLock()
 
 BED_CONTACT_Z_TOL = 0.30
 OVERHANG_Z_MARGIN = 0.35
-OVERHANG_45_NZ = -0.7071
+OVERHANG_45_NZ = -0.71  # just past 45 deg, so exact 45-degree chamfers are not flagged
 OVERHANG_60_NZ = -0.8660
 FLAT_TOP_NZ = 0.95
 

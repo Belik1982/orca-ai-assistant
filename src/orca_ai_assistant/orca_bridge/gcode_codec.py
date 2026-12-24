@@ -132,25 +132,33 @@ def escape_orca_strings_single(s: str) -> str:
 # ============================================================================
 
 _RE_HOMING = re.compile(
-    r"(?:^|\s)(?:G28\b|G32\b|_?CG28\b|PRINT_START\b|START_PRINT\b|HOME\b|G29\b)",
+    r"^\s*(?:\{[^}]*\}\s*)*(?:G28\b|G32\b|_?CG28\b|PRINT_START\b|START_PRINT\b|HOME\b|G29\b)",
     re.IGNORECASE,
 )
 _RE_MOTION_XYZ = re.compile(
-    r"^\s*G0?1?\b(?=.*\b[XYZ][-+]?(?:\d|\.|\[))",
+    r"^\s*G0*[0-3](?!\d)(?=.*[XYZ]\s*[-+]?[\d.\[{])",
     re.IGNORECASE,
 )
+# Z-only lift (safe before homing in relative mode)
+_RE_Z_LIFT = re.compile(r"^\s*G0*[01](?!\d)(?!.*[XY])(?=.*Z\s*\+?[\d.])", re.IGNORECASE)
 _RE_NOZZLE_OFF = re.compile(
-    r"(?:\bM10[49]\b[^;]*\bS0(?:\.0+)?\b|\bTURN_OFF_HEATERS\b|\bPRINT_END\b|\bEND_PRINT\b|"
-    r"\bSET_HEATER_TEMPERATURE\b[^;]*\bHEATER=extruder\b[^;]*\bTARGET=0(?:\.0+)?\b)",
+    r"(?:\bM10[49](?!\d)[^;\n]*(?<![A-Z])S0(?:\.0+)?(?![\d.])|\bTURN_OFF_HEATERS\b|\bPRINT_END\b|\bEND_PRINT\b|"
+    r"\bSET_HEATER_TEMPERATURE\b[^;\n]*\bHEATER=extruder\b[^;\n]*\bTARGET=0(?:\.0+)?(?![\d.]))",
     re.IGNORECASE,
 )
 _RE_BED_OFF = re.compile(
-    r"(?:\bM1[49]0\b[^;]*\bS0(?:\.0+)?\b|\bTURN_OFF_HEATERS\b|\bPRINT_END\b|\bEND_PRINT\b|"
-    r"\bSET_HEATER_TEMPERATURE\b[^;]*\bHEATER=heater_bed\b[^;]*\bTARGET=0(?:\.0+)?\b)",
+    r"(?:\bM1[49]0(?!\d)[^;\n]*(?<![A-Z])S0(?:\.0+)?(?![\d.])|\bTURN_OFF_HEATERS\b|\bPRINT_END\b|\bEND_PRINT\b|"
+    r"\bSET_HEATER_TEMPERATURE\b[^;\n]*\bHEATER=heater_bed\b[^;\n]*\bTARGET=0(?:\.0+)?(?![\d.]))",
     re.IGNORECASE,
 )
-_RE_NOZZLE_TEMP_LIT = re.compile(r"\bM10[49]\b[^;]*\bS(\d+(?:\.\d+)?)\b", re.IGNORECASE)
-_RE_BED_TEMP_LIT = re.compile(r"\bM1[49]0\b[^;]*\bS(\d+(?:\.\d+)?)\b", re.IGNORECASE)
+_RE_NOZZLE_TEMP_LIT = re.compile(
+    r"(?:\bM10[49](?!\d).*?(?<![A-Z])[SR]|\bHEATER=extruder\d*\b.*?\bTARGET=)(\d+(?:\.\d+)?)",
+    re.IGNORECASE,
+)
+_RE_BED_TEMP_LIT = re.compile(
+    r"(?:\bM1[49]0(?!\d).*?(?<![A-Z])[SR]|\bHEATER=heater_bed\b.*?\bTARGET=)(\d+(?:\.\d+)?)",
+    re.IGNORECASE,
+)
 
 
 def _strip_gcode_comment(line: str) -> str:
@@ -212,9 +220,14 @@ def lint_custom_gcode(
     if k == "machine_start_gcode":
         seen_homing = False
         motion_before_homing = False
+        relative = False
         for ln in non_empty_code:
+            if re.match(r"G9[01]\b", ln, re.IGNORECASE):
+                relative = ln[2] == "1"
             if _RE_HOMING.search(ln):
                 seen_homing = True
+            elif relative and _RE_Z_LIFT.match(ln):
+                continue
             elif not seen_homing and _RE_MOTION_XYZ.match(ln):
                 motion_before_homing = True
                 break

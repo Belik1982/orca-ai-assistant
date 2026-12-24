@@ -31,7 +31,7 @@ from orca_ai_assistant.orca_bridge.slice_renderer import render_slice_preview_fr
 if TYPE_CHECKING:
     from orca_ai_assistant.controller.controller import AssistantController
 
-_SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
+_SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 _MAX_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB
 _MAX_BATCH_SIZE = 16
 _MAX_MCP_GCODE_FILE_BYTES = 250 * 1024 * 1024  # 250 MiB
@@ -509,7 +509,12 @@ class _MCPRequestHandler(http.server.BaseHTTPRequestHandler):
         content_type: str | None = "application/json; charset=utf-8",
         extra_headers: dict[str, str] | None = None,
     ) -> None:
+        if status >= 400:
+            # The request body may still be unread: do not let it be parsed as the next request
+            self.close_connection = True
         self.send_response(status)
+        if status >= 400:
+            self.send_header("Connection", "close")
         if content_type and body:
             self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
@@ -567,7 +572,7 @@ class _MCPRequestHandler(http.server.BaseHTTPRequestHandler):
         if not presented:
             presented = str(self.headers.get("X-Orca-MCP-Token") or "").strip()
 
-        if not presented or not hmac.compare_digest(presented, expected):
+        if not presented or not hmac.compare_digest(presented.encode("utf-8"), expected.encode("utf-8")):
             self._send_json(
                 401,
                 {"error": "Unauthorized: invalid or missing MCP bearer token"},
@@ -963,7 +968,12 @@ class OrcaMCPServer:
             return self._rpc_ok(req_id, {"resources": _RESOURCE_DEFINITIONS})
 
         if method == "resources/read":
-            return self._handle_resource_read(req_id, params)
+            try:
+                with self._dispatch_lock:
+                    return self._handle_resource_read(req_id, params)
+            except Exception as exc:
+                self._record_call("resources/read", str(params.get("uri") or ""), False, f"Exception: {exc}")
+                return self._rpc_err(req_id, -32603, f"Internal error: {exc}")
 
         if method in ("prompts/list",):
             return self._rpc_ok(req_id, {"prompts": []})
@@ -1000,16 +1010,11 @@ class OrcaMCPServer:
                 extra_content = [item for item in popped if isinstance(item, dict)]
 
         self._record_call("tools/call", tool_name, not is_error, summary)
-        text = json.dumps(result, ensure_ascii=False, indent=2)
+        text = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
         content_blocks: list[dict[str, Any]] = [{"type": "text", "text": text}]
         content_blocks.extend(extra_content)
-        payload: dict[str, Any] = {
-            "content": content_blocks,
-            "isError": bool(is_error),
-        }
-        if isinstance(result, dict):
-            payload["structuredContent"] = result
-        return self._rpc_ok(req_id, payload)
+        # No structuredContent: it duplicates the text, and some clients then drop the image blocks
+        return self._rpc_ok(req_id, {"content": content_blocks, "isError": bool(is_error)})
 
     def _handle_resource_read(self, req_id: Any, params: dict[str, Any]) -> dict[str, Any]:
         uri = str(params.get("uri") or "").strip()

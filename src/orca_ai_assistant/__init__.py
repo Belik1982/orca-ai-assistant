@@ -1,4 +1,4 @@
-"""Orca AI Assistant v3.0.0 — OrcaSlicer 2.5+ plugin entry point."""
+"""Orca AI Assistant — OrcaSlicer 2.5+ plugin entry point."""
 
 from __future__ import annotations
 

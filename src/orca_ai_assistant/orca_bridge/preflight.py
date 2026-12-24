@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..core.constants import norm_lang, tr
-from .enums import FLAT_SETTING_INFO
+from .enums import FLAT_SETTING_INFO, bed_temp_key
 from .gcode_codec import lint_custom_gcode
 
 
@@ -401,7 +401,7 @@ def run_preflight_checks(
 
         if fam == "PLA":
             if bt > 70.0:
-                bed_key = "textured_plate_temp" if "textured" in curr_bed.lower() else "hot_plate_temp"
+                bed_key = bed_temp_key(curr_bed)
                 add_check(
                     f"pla_bed_too_hot_s{slot_num}",
                     "warn",
@@ -437,7 +437,7 @@ def run_preflight_checks(
                 if nt > 0 and nt < 220.0:
                     fixes.append(_fix_item("nozzle_temperature", "240", l, category="filament", slot=slot_num))
                 if bt > 0 and bt < 65.0:
-                    bed_key = "textured_plate_temp" if "textured" in curr_bed.lower() else "hot_plate_temp"
+                    bed_key = bed_temp_key(curr_bed)
                     fixes.append(_fix_item(bed_key, "75", l, category="filament", slot=slot_num))
                 add_check(
                     f"petg_thermal_low_s{slot_num}",
@@ -459,7 +459,7 @@ def run_preflight_checks(
                 if nt > 0 and nt < 240.0:
                     fixes.append(_fix_item("nozzle_temperature", "260", l, category="filament", slot=slot_num))
                 if bt > 0 and bt < 90.0:
-                    bed_key = "textured_plate_temp" if "textured" in curr_bed.lower() else "hot_plate_temp"
+                    bed_key = bed_temp_key(curr_bed)
                     fixes.append(_fix_item(bed_key, "100", l, category="filament", slot=slot_num))
                 add_check(
                     f"abs_asa_thermal_low_s{slot_num}",
