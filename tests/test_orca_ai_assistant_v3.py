@@ -2114,7 +2114,7 @@ console.log("MARKDOWN_JS_OK");
         self.assertGreater(green_px, 10000)
         self.assertGreater(cyan_px, 10000)
 
-        # Verify MCP render_plate_preview returns ImageContent without leaking png_b64 into structuredContent
+        # Verify MCP render_plate_preview returns ImageContent without leaking png_b64 into the text block
         env = FakeOrcaEnvironment()
         vol_mock = types.SimpleNamespace(
             is_modifier=lambda: False,
@@ -2169,8 +2169,8 @@ console.log("MARKDOWN_JS_OK");
             self.assertEqual(len(tool_out["content"]), 2)
             self.assertEqual(tool_out["content"][1]["type"], "image")
             self.assertEqual(tool_out["content"][1]["mimeType"], "image/png")
-            self.assertNotIn("png_b64", tool_out["structuredContent"])
-            self.assertNotIn("_mcp_extra_content", tool_out["structuredContent"])
+            self.assertNotIn("png_b64", tool_out["content"][0]["text"])
+            self.assertNotIn("_mcp_extra_content", tool_out["content"][0]["text"])
             self.assertNotIn("png_b64", tool_out["content"][0]["text"])
 
     @unittest.skipUnless(HAS_NUMPY, "numpy not available")
@@ -2597,7 +2597,7 @@ class TestBuiltInMCPServer(unittest.TestCase):
                     headers=auth,
                 )
                 self.assertEqual(st, 200)
-                get_res = json.loads(body)["result"]["structuredContent"]
+                get_res = json.loads(json.loads(body)["result"]["content"][0]["text"])
                 self.assertTrue(get_res["ok"])
                 self.assertEqual(get_res["values"]["layer_height"], "0.2")
                 self.assertEqual(get_res["values"]["nozzle_temperature"], "245")
@@ -2631,7 +2631,7 @@ class TestBuiltInMCPServer(unittest.TestCase):
                     headers=auth,
                 )
                 self.assertEqual(st, 200)
-                app_res = json.loads(body)["result"]["structuredContent"]
+                app_res = json.loads(json.loads(body)["result"]["content"][0]["text"])
                 self.assertTrue(app_res["ok"], app_res)
                 self.assertEqual(env.process_values["sparse_infill_pattern"], "crosshatch")
                 self.assertGreater(len(env.notifications), notif_before)
@@ -2662,7 +2662,7 @@ class TestBuiltInMCPServer(unittest.TestCase):
                     body={"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "undo_last_apply", "arguments": {}}},
                     headers=auth,
                 )
-                self.assertTrue(json.loads(body)["result"]["structuredContent"]["ok"])
+                self.assertTrue(json.loads(json.loads(body)["result"]["content"][0]["text"])["ok"])
                 self.assertEqual(env.process_values["sparse_infill_pattern"], "gyroid")
 
                 # 8. set_custom_gcode blocks danger without force, applies safe G-code with diff
@@ -2680,7 +2680,7 @@ class TestBuiltInMCPServer(unittest.TestCase):
                 )
                 gc_err = json.loads(body)["result"]
                 self.assertTrue(gc_err["isError"])
-                self.assertTrue(gc_err["structuredContent"]["blocked_by_linter"])
+                self.assertTrue(json.loads(gc_err["content"][0]["text"])["blocked_by_linter"])
 
                 st, _, body = self._http_call(
                     port,
@@ -2697,7 +2697,7 @@ class TestBuiltInMCPServer(unittest.TestCase):
                     },
                     headers=auth,
                 )
-                gc_ok = json.loads(body)["result"]["structuredContent"]
+                gc_ok = json.loads(json.loads(body)["result"]["content"][0]["text"])
                 self.assertTrue(gc_ok["ok"], gc_ok)
                 self.assertIn("+M84", gc_ok["diff"])
 
@@ -2709,7 +2709,7 @@ class TestBuiltInMCPServer(unittest.TestCase):
                     body={"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "manage_snapshots", "arguments": {"action": "save", "name": "MCP Snap"}}},
                     headers=auth,
                 )
-                snap_id = json.loads(body)["result"]["structuredContent"]["snapshots"][0]["id"]
+                snap_id = json.loads(json.loads(body)["result"]["content"][0]["text"])["snapshots"][0]["id"]
                 self.assertTrue(snap_id)
 
                 st, _, body = self._http_call(
@@ -2719,7 +2719,7 @@ class TestBuiltInMCPServer(unittest.TestCase):
                     body={"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "show_notification", "arguments": {"message": "MCP hello", "level": "info"}}},
                     headers=auth,
                 )
-                self.assertTrue(json.loads(body)["result"]["structuredContent"]["displayed_native"])
+                self.assertTrue(json.loads(json.loads(body)["result"]["content"][0]["text"])["displayed_native"])
 
                 # 10. Read-only & G-code write toggles enforce permissions
                 storage.update_settings({"mcp_allow_gcode_write": False})
@@ -3351,10 +3351,10 @@ G1 X60 Y50 E0.4 F4000
         self.assertTrue(res["ok"], res)
         self.assertTrue(res["image_dropped"])
         self.assertEqual(len(anth_calls), 2)
-        self.assertIn("VISUAL LEGEND", anth_calls[0]["system"])
-        self.assertNotIn("VISUAL LEGEND", anth_calls[1]["system"])
+        self.assertIn("VISUAL LEGEND", json.dumps(anth_calls[0]["system"]))
+        self.assertNotIn("VISUAL LEGEND", json.dumps(anth_calls[1]["system"]))
         self.assertIn("output_config", anth_calls[1])
-        self.assertIsInstance(anth_calls[1]["messages"][0]["content"], str)
+        self.assertEqual([b["type"] for b in anth_calls[1]["messages"][0]["content"]], ["text"])
 
         # Case 2: OpenRouter HTTP 404 ("No endpoints found that support image input")
         or_calls: list[dict[str, Any]] = []

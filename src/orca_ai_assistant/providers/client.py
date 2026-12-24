@@ -157,7 +157,14 @@ def _format_http_error(
     base_msg = f"{prefix} (HTTP {code}): {err_text}"
     hint = ""
 
-    if code == 401:
+    if provider == "anthropic" and (code == 402 or "credit balance" in err_text.lower()):
+        hint = tr(
+            l,
+            "Подсказка: кредиты API исчерпаны или сгорели. Проверьте баланс и лимит расходов workspace: platform.claude.com → Settings → Billing. Ключ должен быть из организации Console, привязанной к вашей подписке.",
+            "Підказка: кредити API вичерпано або вони згоріли. Перевірте баланс і ліміт витрат workspace: platform.claude.com → Settings → Billing. Ключ має бути з організації Console, прив'язаної до вашої підписки.",
+            "Hint: API credits are used up or expired. Check the balance and the workspace spend limit: platform.claude.com → Settings → Billing. The key must belong to the Console organization linked to your subscription.",
+        )
+    elif code == 401:
         hint = tr(
             l,
             "Подсказка: проверьте корректность API-ключа (возможно, ключ неверный, отозван или не скопирован полностью).",
@@ -347,6 +354,12 @@ def _extract_usage(usage_obj: Any, current_in: int = 0, current_out: int = 0) ->
     if not isinstance(usage_obj, dict):
         return current_in, current_out
     in_val = usage_obj.get("input_tokens")
+    if in_val is not None:
+        # Anthropic reports cached prompt tokens separately from input_tokens
+        in_val = sum(
+            int(usage_obj.get(k) or 0)
+            for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+        )
     if in_val is None:
         in_val = usage_obj.get("prompt_tokens")
     out_val = usage_obj.get("output_tokens")
@@ -527,7 +540,9 @@ def send_chat_completion(
     on_thinking: Any = None,
     cancel_token: CancelToken | None = None,
     timeout: float = 120.0,
+    system_context: str = "",
 ) -> dict[str, Any]:
+    """`system_context` is the per-request part of the system prompt, kept apart so the static part stays cacheable."""
     l = norm_lang(lang)
     if cancel_token is not None and cancel_token.is_cancelled():
         return {"ok": False, "cancelled": True, "partial_reply": ""}
@@ -556,11 +571,31 @@ def send_chat_completion(
     has_initial_image = bool(isinstance(image_attachment, dict) and image_attachment.get("base64"))
     active_image: dict[str, str] | None = image_attachment if has_initial_image else None
     image_dropped = False
-    effective_sys_prompt = (
-        f"{system_prompt}\n\n{visual_legend}".strip()
-        if (active_image is not None and visual_legend)
-        else system_prompt
-    )
+    use_prompt_cache = provider == "anthropic"
+
+    def _system_text(with_image: bool) -> str:
+        parts = (system_prompt, system_context, visual_legend if with_image else "")
+        return "\n\n".join(p for p in parts if p).strip()
+
+    def _anthropic_prompt(image: dict[str, str] | None) -> dict[str, Any]:
+        """Build `system` + `messages`, with cache breakpoints for the first-party API."""
+        out: dict[str, Any] = {"messages": _sanitize_anthropic_messages(messages, image_attachment=image)}
+        if not use_prompt_cache:
+            if _system_text(image is not None):
+                out["system"] = _system_text(image is not None)
+            return out
+        cache = {"type": "ephemeral"}
+        volatile = "\n\n".join(p for p in (system_context, visual_legend if image is not None else "") if p)
+        blocks = [
+            {"type": "text", "text": t, "cache_control": cache} for t in (system_prompt, volatile) if t.strip()
+        ]
+        if blocks:
+            out["system"] = blocks
+        last = out["messages"][-1]
+        if isinstance(last["content"], str):
+            last["content"] = [{"type": "text", "text": last["content"]}]
+        last["content"][-1]["cache_control"] = cache
+        return out
 
     if protocol == "anthropic":
         url = f"{clean_base}/messages"
@@ -571,17 +606,14 @@ def send_chat_completion(
             "anthropic-version": "2023-06-01",
             "User-Agent": f"OrcaAIAssistant/{PLUGIN_VERSION}",
         }
-        anth_messages = _sanitize_anthropic_messages(messages, image_attachment=active_image)
         model_lower = clean_model.lower()
         is_claude3 = model_lower.startswith("claude-3")
         req_max_tokens = int(max_tokens or 4096)
         body: dict[str, Any] = {
             "model": clean_model,
             "max_tokens": req_max_tokens,
-            "messages": anth_messages,
+            **_anthropic_prompt(active_image),
         }
-        if effective_sys_prompt:
-            body["system"] = effective_sys_prompt
         if use_stream:
             body["stream"] = True
         if is_claude3:
@@ -592,6 +624,9 @@ def send_chat_completion(
             if clean_effort == "none":
                 body["thinking"] = {"type": "disabled"}
             else:
+                if not re.search(r"-4-[015](?!\d)", model_lower):
+                    # Thinking text is omitted by default on current models; ask for the summary shown in the UI
+                    body["thinking"] = {"type": "adaptive", "display": "summarized"}
                 if clean_effort in ("low", "medium", "high"):
                     body["output_config"] = {"effort": clean_effort}
                 if clean_effort == "low":
@@ -612,7 +647,7 @@ def send_chat_completion(
             headers["HTTP-Referer"] = "https://orcaslicer.com"
             headers["X-Title"] = "Orca AI Assistant"
 
-        oai_messages = _build_openai_messages(messages, effective_sys_prompt, image_attachment=active_image)
+        oai_messages = _build_openai_messages(messages, _system_text(active_image is not None), image_attachment=active_image)
         model_lower = clean_model.lower()
         is_gemini = provider == "gemini" or "gemini" in model_lower
         is_gpt5 = model_lower.startswith("gpt-5") or "/gpt-5" in model_lower
@@ -785,6 +820,7 @@ def send_chat_completion(
                         usage_in, usage_out = _extract_usage(ev.get("usage"), usage_in, usage_out)
                     choices = ev.get("choices") or []
                     if choices and isinstance(choices[0], dict):
+                        stop_reason = str(choices[0].get("finish_reason") or stop_reason)
                         delta = choices[0].get("delta") or {}
                         c_piece = delta.get("content")
                         if isinstance(c_piece, str) and c_piece:
@@ -888,17 +924,18 @@ def send_chat_completion(
                 active_image = None
                 image_dropped = True
                 if protocol == "anthropic":
-                    body["messages"] = _sanitize_anthropic_messages(messages, image_attachment=None)
-                    if system_prompt:
-                        body["system"] = system_prompt
-                    else:
-                        body.pop("system", None)
+                    body.pop("system", None)
+                    body.update(_anthropic_prompt(None))
                 else:
-                    body["messages"] = _build_openai_messages(messages, system_prompt, image_attachment=None)
+                    body["messages"] = _build_openai_messages(messages, _system_text(False), image_attachment=None)
                 continue
 
             # Multi-pass HTTP 400 compatibility retry (up to 4 passes)
-            if http_err.code == 400 and http400_retries < _MAX_HTTP400_RETRIES:
+            if (
+                http_err.code == 400
+                and http400_retries < _MAX_HTTP400_RETRIES
+                and "credit balance" not in err_lower
+            ):
                 changed = False
                 if "stream_options" in body and (
                     "stream_options" in err_lower
@@ -929,7 +966,10 @@ def send_chat_completion(
                     or "unrecognized" in err_lower
                     or "extra" in err_lower
                 ):
-                    body.pop("thinking", None)
+                    was_disabled = body.pop("thinking")["type"] == "disabled"
+                    if was_disabled and "disabled" in err_lower and "extra" not in err_lower:
+                        # Thinking cannot be switched off here: use the cheapest effort, not the model default
+                        body["output_config"] = {"effort": "low"}
                     changed = True
                 if "max_tokens" in body and "max_completion_tokens" in err_lower:
                     body["max_completion_tokens"] = body.pop("max_tokens")
@@ -999,6 +1039,17 @@ def send_chat_completion(
             "partial_reply": partial,
         }
 
+    if protocol == "anthropic" and "refusal" in (parsed.get("_stop_reason"), parsed.get("stop_reason")):
+        return {
+            "ok": False,
+            "error": tr(
+                l,
+                f"Модель {clean_model} отклонила запрос (stop_reason: refusal). Переформулируйте вопрос или выберите другую модель.",
+                f"Модель {clean_model} відхилила запит (stop_reason: refusal). Переформулюйте питання або оберіть іншу модель.",
+                f"Model {clean_model} declined the request (stop_reason: refusal). Rephrase it or pick another model.",
+            ),
+        }
+
     def _is_anthropic_thinking_exhausted(res: dict[str, Any]) -> bool:
         if protocol != "anthropic" or not isinstance(res, dict):
             return False
@@ -1065,6 +1116,7 @@ def send_chat_completion(
     reasoning_text = ""
     usage_in = 0
     usage_out = 0
+    stop_reason = parsed.get("_stop_reason") or parsed.get("stop_reason")
 
     if parsed.get("_streamed"):
         reply_text = str(parsed.get("_reply") or "")
@@ -1082,6 +1134,7 @@ def send_chat_completion(
         usage_in, usage_out = _extract_usage(parsed.get("usage"), usage_in, usage_out)
         choices = parsed.get("choices") or []
         if choices and isinstance(choices[0], dict):
+            stop_reason = choices[0].get("finish_reason")
             msg_obj = choices[0].get("message") or {}
             content_val = msg_obj.get("content")
             if isinstance(content_val, str):
@@ -1112,6 +1165,7 @@ def send_chat_completion(
         "reasoning": reasoning_text.strip(),
         "model": clean_model,
         "image_dropped": image_dropped,
+        "truncated": stop_reason in ("max_tokens", "length"),
         "usage": {
             "input_tokens": max(0, int(usage_in)),
             "output_tokens": max(0, int(usage_out)),

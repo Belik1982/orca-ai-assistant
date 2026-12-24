@@ -11,6 +11,7 @@ from .enums import (
     FLAT_SETTING_INFO,
     SLICER_SETTINGS_I18N,
     _match_single_enum,
+    bed_temp_key,
     normalize_and_validate_setting,
     normalize_setting_category,
 )
@@ -393,7 +394,9 @@ def inspect_slicer_presets(lang: str = "ru", include_gcode: bool = True) -> dict
             tex_t = _extract_value_str(_safe_preset_config_value(fp, "textured_plate_temp"))
             eng_t = _extract_value_str(_safe_preset_config_value(fp, "eng_plate_temp"))
             cool_t = _extract_value_str(_safe_preset_config_value(fp, "cool_plate_temp"))
-            bed_t = _pick_bed_temp_for_plate(curr_bed_type, hot_t, tex_t, eng_t, cool_t)
+            bed_t = (
+                _extract_value_str(_safe_preset_config_value(fp, bed_temp_key(curr_bed_type))) if curr_bed_type else ""
+            ) or _pick_bed_temp_for_plate(curr_bed_type, hot_t, tex_t, eng_t, cool_t)
 
             slot_entry: dict[str, Any] = {
                 "slot": slot_num,
@@ -554,6 +557,10 @@ _BED_TEMP_KEYS: frozenset[str] = frozenset({
     "cool_plate_temp_initial_layer",
     "eng_plate_temp",
     "eng_plate_temp_initial_layer",
+    "textured_cool_plate_temp",
+    "textured_cool_plate_temp_initial_layer",
+    "supertack_plate_temp",
+    "supertack_plate_temp_initial_layer",
 })
 
 
@@ -635,14 +642,13 @@ def _align_vector_cardinality(
         not raw_preset_val
         or key in CUSTOM_GCODE_KEYS
         or key in _NON_VECTOR_COMMA_KEYS
-        or "," not in raw_preset_val
         or raw_preset_val.lstrip().startswith('"')
     ):
         return wire_val, None, None, 0
 
     prev_parts = [p.strip() for p in raw_preset_val.split(",")]
     expected_len = len(prev_parts)
-    if expected_len < 2 or any(p == "" for p in prev_parts):
+    if (expected_len < 2 and "," not in wire_val) or any(p == "" for p in prev_parts):
         return wire_val, None, None, 0
 
     # Ensure previous value is genuinely a multi-element scalar/enum vector (not coordinates or prose)
@@ -753,10 +759,14 @@ def apply_settings_to_orcaslicer(
     *,
     enforce_limits: bool = False,
     force: bool = False,
+    restoring: bool = False,
 ) -> dict[str, Any]:
     """
     Validate, normalize, capture rollback values, and commit setting changes
     to OrcaSlicer presets with automatic per-key fallback if batch commit fails.
+
+    `restoring` (undo / snapshot): values came from the host itself, so one that is
+    missing from our enum lists is written back as is.
     """
     l = norm_lang(lang)
     applied: list[dict[str, Any]] = []
@@ -798,8 +808,15 @@ def apply_settings_to_orcaslicer(
         cat = normalize_setting_category(key, str(ch.get("category") or ""))
         try:
             slot_num = max(1, int(ch.get("slot") or 1)) if cat == "filament" else 0
-        except Exception:
-            slot_num = 1 if cat == "filament" else 0
+        except (TypeError, ValueError):
+            bad_slot = ch.get("slot")
+            errors.append(tr(
+                l,
+                f"{key}: некорректный номер слота {bad_slot!r} (ожидается целое число).",
+                f"{key}: некоректний номер слота {bad_slot!r} (очікується ціле число).",
+                f"{key}: invalid slot {bad_slot!r} (expected an integer).",
+            ))
+            continue
 
         is_gcode = key in CUSTOM_GCODE_KEYS
         default_label = (
@@ -818,6 +835,8 @@ def apply_settings_to_orcaslicer(
         else:
             raw_val = "" if ch.get("value") is None else str(ch.get("value"))
             norm_val, note, err = normalize_and_validate_setting(key, raw_val, cat, lang=l)
+            if err and restoring:
+                norm_val, note, err = raw_val, None, None
             if err:
                 errors.append(f"{key}: {err}")
                 continue
@@ -841,6 +860,17 @@ def apply_settings_to_orcaslicer(
                 warnings.append(f"{key}: {vec_warn}")
             wire_val = aligned_val
             display_val = aligned_val
+
+        if enforce_limits and key in _NOZZLE_TEMP_KEYS | _BED_TEMP_KEYS and not all(
+            re.fullmatch(r"-?\d+(?:\.\d+)?|nil", tok.strip()) for tok in wire_val.split(",")
+        ):
+            errors.append(tr(
+                l,
+                f"{key}: '{wire_val}' — не число (температура задаётся без единиц измерения).",
+                f"{key}: '{wire_val}' — не число (температура задається без одиниць виміру).",
+                f"{key}: '{wire_val}' is not a number (give the temperature without units).",
+            ))
+            continue
 
         if not is_gcode and enforce_limits:
             nums = _parse_all_floats(wire_val)
@@ -922,6 +952,7 @@ def apply_settings_to_orcaslicer(
                 "display_val": display_val,
                 "prev_val": prev_val,
                 "is_gcode": is_gcode,
+                "had_prev": from_preset,
                 "expected_vec_len": expected_vec_len,
             })
 
@@ -960,7 +991,7 @@ def apply_settings_to_orcaslicer(
             "previous_value": item["prev_val"],
             "is_gcode": item["is_gcode"],
         })
-        if item["prev_val"] != "" or item["is_gcode"]:
+        if item["prev_val"] != "" or item["is_gcode"] or item["had_prev"]:
             rb: dict[str, Any] = {
                 "category": item["category"],
                 "key": item["key"],
@@ -1098,6 +1129,22 @@ def capture_full_preset_snapshot(lang: str = "ru") -> dict[str, Any]:
                     "label": FLAT_SETTING_INFO.get(orca_key, {}).get(l) or orca_key,
                     "value": val,
                 })
+        for orca_key, info in FLAT_SETTING_INFO.items():
+            if (
+                info.get("category") != "filament"
+                or orca_key in dict(_slot_key_map)
+                or orca_key in ("filament_type", "filament_vendor")
+            ):
+                continue
+            val, found = _read_raw_preset_value(orca_key, "filament", slot_num)
+            if found and val != "":
+                changes.append({
+                    "category": "filament",
+                    "slot": slot_num,
+                    "key": orca_key,
+                    "label": info.get(l) or orca_key,
+                    "value": val,
+                })
         if slot_info.get("start_gcode"):
             changes.append({
                 "category": "filament",
@@ -1127,6 +1174,20 @@ def capture_full_preset_snapshot(lang: str = "ru") -> dict[str, Any]:
             "label": gmeta.get(l) or gkey,
             "value": gval,
         })
+
+    # G-code fields that are empty now must become empty again on restore
+    captured = {(c["key"], c.get("slot", 0)) for c in changes}
+    for gkey, gmeta in CUSTOM_GCODE_KEYS.items():
+        gcat = gmeta.get("category", "printer")
+        slots = range(1, len(presets.get("filament_slots") or []) + 1) if gcat == "filament" else (0,)
+        for slot_num in slots:
+            val, found = _read_raw_preset_value(gkey, gcat, slot_num)
+            if (gkey, slot_num) in captured or not found or val.strip():
+                continue
+            entry = {"category": gcat, "key": gkey, "label": gmeta.get(l) or gkey, "value": ""}
+            if slot_num:
+                entry["slot"] = slot_num
+            changes.append(entry)
 
     return {
         "captured_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),

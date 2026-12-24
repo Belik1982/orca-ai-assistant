@@ -1,5 +1,18 @@
 # Changelog
 
+## [3.3.3] - 2026-12-24
+### Fixed
+- **Anthropic API spending (`providers/client.py`, `controller.py`)**: static prompt, scene context and chat history are now prompt-cached; cached tokens are counted in the usage meter; error messages and local slash-command output are no longer sent to the model; an exhausted credit balance and `stop_reason: refusal` no longer trigger a second request and get a clear message; "Instant" effort on models that cannot disable thinking uses `low` instead of the model default; replies cut by `max_tokens` are marked; the Thinking preview is no longer empty on current Claude models (which turns adaptive thinking on for Opus 4.7/4.8 at every effort except "Instant").
+- **Preset write safety (`presets.py`, `controller.py`)**: the temperature guard now also covers calibration and pre-flight fixes, Supertack and Textured Cool plates, and non-numeric values (`450C`, `nan`); a vector is no longer written over a scalar preset; an unreadable slot is an error instead of silently becoming slot 1.
+- **Undo and snapshots (`presets.py`)**: values missing from the plugin's enum lists and previously empty text fields are restored; snapshots include all catalog filament settings and empty G-code fields.
+- **G-code linter (`gcode_codec.py`)**: heater shutoff is matched per line (`M104 S200` followed by `M106 S0` no longer passes); recognizes `M109 R`, `M104S450` and Klipper `TARGET=`; detects `G00`, `G1X..` and templated moves before homing; a relative Z lift before `G28` is allowed.
+- **Pre-flight (`preflight.py`, `geometry.py`)**: bed temperature is read and fixed for the active plate type; exact 45-degree chamfers are no longer reported as overhangs.
+- **MCP server (`mcp/server.py`)**: a rejected request no longer breaks the next one on the same connection; a non-ASCII token returns 401; a failed resource read returns a JSON-RPC error; protocol versions 2025-06-18 and 2025-11-25 are negotiated.
+
+### Changed
+- MCP tool results are one compact JSON text block (plus images). The duplicate `structuredContent` field is removed.
+- Claude Opus 5.6 and Sonnet 5.6 added to the suggested models.
+
 ## [3.3.2] - 2026-12-12
 ### Fixed
 - **Preserved Multi-Element Preset Vector Cardinality & AMS Slot Alignment (`presets.py`)**: Fixed a critical bug on multi-variant/multi-extruder profiles (e.g., Bambu Lab P2S storing `"250,250"` or `"21,40"` per filament slot) where writing a 1-element scalar (`"240"`) could shift subsequent AMS slots inside OrcaSlicer's `CONFIG_BLOCK` (causing a downstream slot to inherit another slot's temperature/fan settings). Scalar writes now automatically expand to match the preset vector length, matching vectors pass through, mismatched lengths are rejected before `tx.commit()`, non-uniform vectors emit an expansion warning, duplicate keys in a batch are deduplicated, and a post-commit vector length check auto-reverts on drift.

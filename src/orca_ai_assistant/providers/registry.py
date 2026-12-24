@@ -19,8 +19,10 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
         },
         "suggested_models": [
             {"id": "claude-fable-5-2", "name": "Claude Fable 5.2 (Max Reasoning)"},
-            {"id": "claude-opus-5-5", "name": "Claude Opus 5.5 (Flagship)"},
-            {"id": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5 (Fast & Smart)"},
+            {"id": "claude-opus-5-6", "name": "Claude Opus 5.6 (Flagship)"},
+            {"id": "claude-sonnet-5-6", "name": "Claude Sonnet 5.6 (Fast & Smart)"},
+            {"id": "claude-opus-5-5", "name": "Claude Opus 5.5"},
+            {"id": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5"},
             {"id": "claude-haiku-5-5", "name": "Claude Haiku 5.5 (Ultra Fast)"},
             {"id": "claude-sonnet-5", "name": "Claude Sonnet 5"},
             {"id": "claude-opus-4-8", "name": "Claude Opus 4.8"},

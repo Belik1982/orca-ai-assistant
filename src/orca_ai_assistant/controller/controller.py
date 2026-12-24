@@ -1720,7 +1720,8 @@ class AssistantController:
                 active_stream_chat_id=target_chat_id,
             )
 
-            base_sys_prompt = get_system_prompt(lang)
+            sys_prompt = get_system_prompt(lang)
+            ctx_md = ""
             if attach_ctx:
                 with self._lock:
                     last_slice = self._last_slice
@@ -1734,15 +1735,19 @@ class AssistantController:
                     last_slice=last_slice,
                     preflight=preflight,
                 )
-                sys_prompt = f"{base_sys_prompt}\n\n{ctx_md}"
-            else:
-                sys_prompt = base_sys_prompt
 
             target_session = next(
                 (s for s in chats.get("sessions", []) if s.get("id") == target_chat_id),
                 None,
             )
-            history_msgs = list((target_session or {}).get("messages", []))[-20:]
+            # Errors and local slash commands are UI-only: do not pay for them as prompt tokens
+            history_msgs = [
+                m
+                for m in (target_session or {}).get("messages", [])
+                if not m.get("is_error")
+                and m.get("model") != "local"
+                and not str(m.get("content") or "").startswith(("/context", "/gcode", "/debug", "/undo"))
+            ][-20:]
 
             base_url = str(
                 (settings.get("base_urls") or {}).get(provider)
@@ -1783,6 +1788,7 @@ class AssistantController:
                 model_id=model_id,
                 messages=history_msgs,
                 system_prompt=sys_prompt,
+                system_context=ctx_md,
                 temperature=temperature,
                 max_tokens=int(settings.get("max_tokens", 4096)),
                 custom_protocol=str(settings.get("custom_protocol") or "openai"),
@@ -1810,6 +1816,13 @@ class AssistantController:
 
             if resp.get("ok"):
                 reply_text = str(resp.get("reply") or "")
+                if resp.get("truncated"):
+                    reply_text += tr(
+                        lang,
+                        "\n\n*(⚠️ Ответ обрезан по лимиту max_tokens — увеличьте лимит в настройках.)*",
+                        "\n\n*(⚠️ Відповідь обрізано за лімітом max_tokens — збільште ліміт у налаштуваннях.)*",
+                        "\n\n*(⚠️ Reply cut off by the max_tokens limit — raise it in settings.)*",
+                    )
                 reasoning_text = str(resp.get("reasoning") or stream_state["thinking"] or "")
                 usage_raw = resp.get("usage") if isinstance(resp.get("usage"), dict) else {}
                 in_tok = int(usage_raw.get("input_tokens") or 0)
@@ -2003,7 +2016,8 @@ class AssistantController:
         res = apply_settings_to_orcaslicer(
             changes,
             lang=lang,
-            enforce_limits=(source in ("mcp", "chat", "ai")),
+            enforce_limits=not source.startswith("snapshot:"),
+            restoring=source.startswith("snapshot:"),
             force=force,
         )
         applied = res.get("applied") if isinstance(res.get("applied"), list) else []
@@ -2111,7 +2125,7 @@ class AssistantController:
             self.emit({"type": "toast", "text": msg, "is_error": True})
             return {"ok": False, "applied": [], "errors": [msg], "warnings": []}
 
-        res = apply_settings_to_orcaslicer(rollback, lang=lang)
+        res = apply_settings_to_orcaslicer(rollback, lang=lang, restoring=True)
         applied = res.get("applied") if isinstance(res.get("applied"), list) else []
         if not res.get("ok") and not applied:
             self.storage.push_apply_record(record)
