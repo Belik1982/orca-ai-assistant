@@ -10,7 +10,10 @@ from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - optional in bare environments
+    np = None  # type: ignore[assignment]
 
 from orca_ai_assistant.controller.controller import AssistantController
 from orca_ai_assistant.core.storage import StorageManager
@@ -252,10 +255,14 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(self._run({"enable_support": "1"}, obj)[cid]["fix"], [])
 
 
-_BOX_TRIS = np.array([
-    [0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4],
-    [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7],
-])
+_BOX_TRIS = (
+    np.array([
+        [0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4],
+        [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7],
+    ])
+    if np is not None
+    else None
+)
 
 
 def _box(lo: tuple[float, float, float], hi: tuple[float, float, float]) -> dict[str, Any]:
@@ -279,6 +286,7 @@ def _sphere(radius: float, steps: int = 40) -> dict[str, Any]:
     return {"vertices": np.array(verts), "triangles": np.array(tris)}
 
 
+@unittest.skipIf(np is None, "numpy not installed")
 class GeometryTests(unittest.TestCase):
     def _geo(self, *items: dict[str, Any]) -> dict[str, Any]:
         geo = geometry.analyze_object_meshes_numpy(list(items))
@@ -326,6 +334,7 @@ class GeometryTests(unittest.TestCase):
         self.assertTrue(any("do not touch the bed" in w["text"] for w in plate["warnings"]))
 
 
+@unittest.skipIf(np is None, "numpy not installed")
 class LegendTests(unittest.TestCase):
     def _png_size(self, res: dict[str, Any]) -> tuple[int, int]:
         self.assertTrue(res["ok"], res)
