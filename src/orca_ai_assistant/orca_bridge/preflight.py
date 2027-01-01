@@ -1,10 +1,31 @@
 from __future__ import annotations
 
+import math
+import re
 from typing import Any
 
 from ..core.constants import norm_lang, tr
 from .enums import FLAT_SETTING_INFO, bed_temp_key
 from .gcode_codec import lint_custom_gcode
+
+# Material family -> (max nozzle, suggested nozzle, max bed, suggested bed), deg C
+_FAMILY_TEMPS: dict[str, tuple[float, float, float, float]] = {
+    "PLA": (245.0, 210.0, 70.0, 60.0),
+    "PETG": (280.0, 240.0, 100.0, 75.0),
+    "ABS": (290.0, 260.0, 120.0, 100.0),
+    "ASA": (290.0, 260.0, 120.0, 100.0),
+    "TPU": (260.0, 225.0, 80.0, 45.0),
+    "PA": (330.0, 280.0, 120.0, 100.0),
+    "PC": (330.0, 280.0, 130.0, 110.0),
+}
+_ABRASIVE_RE = re.compile(
+    r"(?:(?<![A-Z])(?:CF|GF)\d*(?![A-Z])"
+    r"|(?:PA|PETG|PLA|ABS|ASA|PC|PET)(?:HT)?(?:CF|GF)\d*(?![A-Z])"
+    r"|CARBON[\s_-]*FIBER|GLASS[\s_-]*FIBER)"
+)
+_SOFT_NOZZLES = frozenset({"brass", "stainless_steel"})
+_MIN_SHELL_MM = 0.5
+_ORGANIC_FLAT_TOP_PCT = 20.0
 
 
 def _to_float(val: Any, default: float = 0.0) -> float:
@@ -127,7 +148,15 @@ def run_preflight_checks(
             "close_fan_first_layers": fv.get("close_fan_the_first_x_layers", ""),
         }]
 
+    enable_support = str(fv.get("enable_support") or "0").strip()
+
+    def supports_enabled(obj: dict[str, Any]) -> bool:
+        overrides = obj.get("object_overrides") or {}
+        return str(overrides.get("enable_support", enable_support)).strip() == "1"
+
     used_slot_nums: set[int] = set()
+    modifier_slot_nums: set[int] = set()
+    support_slot_nums: set[int] = set()
     for o in objects:
         if not isinstance(o, dict):
             continue
@@ -140,6 +169,28 @@ def run_preflight_checks(
             iv = _to_int(obj_ov.get("extruder"), 0)
             if iv > 0:
                 used_slot_nums.add(iv)
+        for mod in o.get("modifier_overrides") or []:
+            if not isinstance(mod, dict):
+                continue
+            # Negative volumes and support enforcers/blockers do not print their own filament
+            if re.search(r"negative|support", str(mod.get("type") or ""), re.IGNORECASE):
+                continue
+            ov = _to_int((mod.get("overrides") or {}).get("extruder"), 0)
+            eid = ov if ov > 0 else _to_int(mod.get("extruder_id"), 0)
+            if eid > 0:
+                modifier_slot_nums.add(eid)
+        if supports_enabled(o):
+            for skey in ("support_filament", "support_interface_filament"):
+                sid = _to_int((o.get("object_overrides") or {}).get(skey) or presets_d.get(skey), 0)
+                if sid > 0:
+                    support_slot_nums.add(sid)
+
+    model_and_mod_slots = used_slot_nums | modifier_slot_nums
+    support_only_slot_nums = support_slot_nums - model_and_mod_slots
+
+    # Without known object slots every loaded slot stays active, so there is nothing to add
+    if used_slot_nums:
+        used_slot_nums |= modifier_slot_nums | support_slot_nums
 
     if used_slot_nums and not bool(plate_d.get("is_mm_painted", False)):
         matched_slots = [s for s in slots if _to_int(s.get("slot"), 1) in used_slot_nums]
@@ -258,6 +309,47 @@ def run_preflight_checks(
                 ],
             )
 
+    elif has_outer_brim:
+        # A brim helps, but a near-point contact can still break off
+        point_base_objs = [o for o in small_base_objs if _to_float(o.get("bed_contact_mm2")) < 10.0]
+        if point_base_objs:
+            o0 = min(point_base_objs, key=lambda o: _to_float(o.get("bed_contact_mm2")))
+            add_check(
+                "tiny_bed_contact_with_brim",
+                "warn",
+                "adhesion",
+                tr(l, "Почти точечный контакт со столом", "Майже точковий контакт зі столом", "Near-Point Bed Contact"),
+                tr(
+                    l,
+                    f"«{o0.get('name')}»: контакт всего {_to_float(o0.get('bed_contact_mm2')):.1f} мм² при высоте {_to_float(o0.get('size_z')):.1f} мм. Одной каймы может не хватить: срежьте низ, добавьте поддержки или смените ориентацию.",
+                    f"«{o0.get('name')}»: контакт лише {_to_float(o0.get('bed_contact_mm2')):.1f} мм² при висоті {_to_float(o0.get('size_z')):.1f} мм. Самої кайми може не вистачити: зріжте низ, додайте підтримки або змініть орієнтацію.",
+                    f'"{o0.get("name")}": bed contact is only {_to_float(o0.get("bed_contact_mm2")):.1f} mm² at height {_to_float(o0.get("size_z")):.1f} mm. A brim alone may not hold it: cut the base flat, add supports, or reorient.',
+                ),
+                4,
+            )
+
+    # --- 2b. Lower regions hanging just above the bed ---
+    hanging_objs = [o for o in objects if o.get("near_bed_islands")]
+    if hanging_objs:
+        o0 = hanging_objs[0]
+        islands = o0["near_bed_islands"]
+        gap = min(_to_float(i.get("gap_mm")) for i in islands)
+        unsupported = not all(supports_enabled(o) or o.get("support_painted") for o in hanging_objs)
+        add_check(
+            "near_bed_islands",
+            "warn",
+            "geometry",
+            tr(l, "Нижние части не касаются стола", "Нижні частини не торкаються столу", "Lower Regions Do Not Touch the Bed"),
+            tr(
+                l,
+                f"«{o0.get('name')}»: областей, висящих над столом: {len(islands)}, зазор от {gap:g} мм. Без опоры они начнут печататься в воздухе. Поверните деталь, срежьте низ или проверьте поддержки под ними.",
+                f"«{o0.get('name')}»: областей, що висять над столом: {len(islands)}, зазор від {gap:g} мм. Без опори вони почнуть друкуватися в повітрі. Поверніть деталь, зріжте низ або перевірте підтримки під ними.",
+                f'"{o0.get("name")}": {len(islands)} region(s) hang above the bed, gap from {gap:g} mm. Unsupported, they start printing in mid-air. Reorient the part, cut the base flat, or check the supports under them.',
+            ),
+            12 if unsupported else 5,
+            fix=[_fix_item("enable_support", "1", l)] if unsupported and enable_support != "1" else None,
+        )
+
     # --- 3. Tall / narrow part stability (H/B >= 2.8 & Z >= 40) ---
     infill_pattern = str(fv.get("sparse_infill_pattern") or "").strip().lower()
     tall_objs = [
@@ -311,7 +403,6 @@ def run_preflight_checks(
         )
 
     # --- 5. Critical overhangs with supports disabled ---
-    enable_support = str(fv.get("enable_support") or "0").strip()
     oh60 = _to_float(plate_d.get("total_overhang_60_mm2", 0.0))
     oh45 = _to_float(plate_d.get("total_overhang_45_mm2", 0.0))
     all_painted = bool(objects) and all(bool(o.get("support_painted", False)) for o in objects)
@@ -350,14 +441,30 @@ def run_preflight_checks(
         nozzle_diff = (max(nozzle_vals) - min(nozzle_vals)) if len(nozzle_vals) >= 2 else 0.0
         bed_diff = (max(bed_vals) - min(bed_vals)) if len(bed_vals) >= 2 else 0.0
 
+        non_support_fams = {
+            x[1] for x in slot_summaries if x[1] != "?" and x[0] not in support_only_slot_nums
+        }
         incompatible_pair = (
             ("PLA" in fams and bool(fams & {"ABS", "ASA", "PC", "PA"}))
-            or ("PLA" in fams and "PETG" in fams and (nozzle_diff >= 25.0 or bed_diff >= 15.0))
+            or ("PLA" in non_support_fams and "PETG" in non_support_fams and (nozzle_diff >= 25.0 or bed_diff >= 15.0))
         )
-        if incompatible_pair or bed_diff >= 20.0 or nozzle_diff >= 40.0:
+        temp_ranges = [
+            (_to_float(s.get("nozzle_temperature_range_low")), _to_float(s.get("nozzle_temperature_range_high")))
+            for s in active_slots
+        ]
+        temp_ranges = [(lo, hi) for lo, hi in temp_ranges if lo > 0 and hi > 0]
+        no_common_temp = len(temp_ranges) >= 2 and max(r[0] for r in temp_ranges) > min(r[1] for r in temp_ranges)
+        if incompatible_pair or bed_diff >= 20.0 or nozzle_diff >= 40.0 or no_common_temp:
             desc = ", ".join(
                 f"Slot {sn}: {fam} ({nt:g}/{bt:g}°C)" for sn, fam, nt, bt in slot_summaries
             )
+            if no_common_temp:
+                desc += tr(
+                    l,
+                    "; рекомендованные диапазоны температур сопла не пересекаются",
+                    "; рекомендовані діапазони температур сопла не перетинаються",
+                    "; recommended nozzle temperature ranges do not overlap",
+                )
             add_check(
                 "ams_material_clash",
                 "warn",
@@ -476,6 +583,62 @@ def run_preflight_checks(
                     fix=fixes,
                 )
 
+        # Upper limits: the filament's own range wins over the material family default
+        nozzle_max, nozzle_rec, bed_max, bed_rec = _FAMILY_TEMPS.get(fam, (0.0, 0.0, 0.0, 0.0))
+        nozzle_max = _to_float(s.get("nozzle_temperature_range_high")) or nozzle_max
+        too_hot: list[tuple[str, float, float, float]] = []
+        for tkey, temp in (
+            ("nozzle_temperature", nt),
+            ("nozzle_temperature_initial_layer", _to_float(s.get("nozzle_temp_initial"))),
+        ):
+            if fam == "PLA" and tkey == "nozzle_temperature" and temp > 245.0:
+                continue  # reported above
+            if 0 < nozzle_max < temp:
+                too_hot.append((tkey, temp, nozzle_max, min(nozzle_rec or nozzle_max, nozzle_max)))
+        if fam != "PLA" and 0 < bed_max < bt:
+            too_hot.append((bed_temp_key(curr_bed), bt, bed_max, bed_rec))
+        if too_hot:
+            listed = ", ".join(f"{tkey} {temp:g}°C > {lim:g}°C" for tkey, temp, lim, _ in too_hot)
+            is_extreme = any(temp - lim > 20.0 for _, temp, lim, _ in too_hot)
+            add_check(
+                f"temp_above_limit_s{slot_num}",
+                "danger" if is_extreme else "warn",
+                "thermal",
+                tr(l, f"Температура выше допустимой ({slot_tag})", f"Температура вище допустимої ({slot_tag})", f"Temperature Above Limit ({slot_tag})"),
+                tr(
+                    l,
+                    f"{slot_tag} ({fam or '?'}): {listed}. Риск разложения пластика, подтёков и пробки.",
+                    f"{slot_tag} ({fam or '?'}): {listed}. Ризик розкладання пластику, підтікань і корка.",
+                    f"{slot_tag} ({fam or '?'}): {listed}. Risk of polymer degradation, oozing and clogs.",
+                ),
+                20 if is_extreme else 10,
+                fix=[_fix_item(tkey, f"{rec:g}", l, category="filament", slot=slot_num) for tkey, _, _, rec in too_hot],
+            )
+
+    # --- 7b. Abrasive (carbon/glass-filled) filament on a soft nozzle ---
+    nozzle_types = [
+        t.strip().strip('"').lower() for t in str(presets_d.get("nozzle_type") or "").replace(";", ",").split(",")
+    ]
+    if all(t in _SOFT_NOZZLES for t in nozzle_types):
+        for s in active_slots:
+            fil_label = str(s.get("type") or s.get("name") or "")
+            if not _ABRASIVE_RE.search(f"{s.get('type') or ''} {s.get('name') or ''}".upper()):
+                continue
+            slot_num = int(s.get("slot") or 1)
+            add_check(
+                f"abrasive_filament_soft_nozzle_s{slot_num}",
+                "warn",
+                "filament",
+                tr(l, f"Абразивный филамент и мягкое сопло (Slot {slot_num})", f"Абразивний філамент і м'яке сопло (Slot {slot_num})", f"Abrasive Filament on a Soft Nozzle (Slot {slot_num})"),
+                tr(
+                    l,
+                    f"{fil_label} (Slot {slot_num}) с углеродным или стеклянным волокном быстро изнашивает сопло {nozzle_types[0]}. Нужна закалённая сталь или карбид вольфрама.",
+                    f"{fil_label} (Slot {slot_num}) з вуглецевим або скляним волокном швидко зношує сопло {nozzle_types[0]}. Потрібна загартована сталь або карбід вольфраму.",
+                    f"{fil_label} (Slot {slot_num}) is carbon/glass-filled and quickly wears a {nozzle_types[0]} nozzle. Use hardened steel or tungsten carbide.",
+                ),
+                10,
+            )
+
     # --- 8. Estimated peak volumetric flow > filament_max_volumetric_speed ---
     nozzle_mm = _to_float(fv.get("nozzle_diameter", 0.4), 0.4)
     if nozzle_mm <= 0:
@@ -555,6 +718,27 @@ def run_preflight_checks(
             fix=[_fix_item("layer_height", f"{safe_lh:g}", l)],
         )
 
+    # --- 10b. First layer height > 75% of nozzle diameter ---
+    first_h = _to_float(fv.get("initial_layer_print_height"))
+    if first_h > 0.75 * nozzle_mm + 1e-6:
+        is_extreme = first_h > 0.85 * nozzle_mm + 1e-6
+        # 0.20 mm is a safe default from a 0.4 mm nozzle up; smaller nozzles need less
+        safe_first = 0.2 if nozzle_mm >= 0.4 else round(min(layer_h or nozzle_mm, 0.5 * nozzle_mm), 2)
+        add_check(
+            "initial_layer_height_vs_nozzle",
+            "danger" if is_extreme else "warn",
+            "adhesion",
+            tr(l, f"Первый слой {first_h:g} мм > 75% сопла ({nozzle_mm:g} мм)", f"Перший шар {first_h:g} мм > 75% сопла ({nozzle_mm:g} мм)", f"First Layer {first_h:g} mm > 75% of Nozzle ({nozzle_mm:g} mm)"),
+            tr(
+                l,
+                f"Первый слой {first_h:g} мм для сопла {nozzle_mm:g} мм плохо прижимается к столу. Безопасный предел ≤ {nozzle_mm * 0.75:.2f} мм.",
+                f"Перший шар {first_h:g} мм для сопла {nozzle_mm:g} мм погано притискається до столу. Безпечна межа ≤ {nozzle_mm * 0.75:.2f} мм.",
+                f"A {first_h:g} mm first layer is poorly squished onto the bed by a {nozzle_mm:g} mm nozzle. Keep ≤ {nozzle_mm * 0.75:.2f} mm.",
+            ),
+            20 if is_extreme else 12,
+            fix=[_fix_item("initial_layer_print_height", f"{safe_first:g}", l)],
+        )
+
     # --- 11. High flush / prime-tower waste in last_slice ---
     if isinstance(last_slice, dict) and last_slice.get("ok"):
         total_g = _to_float(last_slice.get("total_filament_g", 0.0))
@@ -620,6 +804,14 @@ def run_preflight_checks(
     # --- 13. Weak shell / top surface pillowing risk ---
     wall_loops = _to_int(fv.get("wall_loops"), 0)
     top_layers = _to_int(fv.get("top_shell_layers"), 0)
+    bottom_layers = _to_int(fv.get("bottom_shell_layers"), 0)
+    # OrcaSlicer adds layers until the shell thickness is reached; 0 layers disables the shell
+    first_shell_h = first_h if first_h > 0 else layer_h
+    top_mm = max(top_layers * layer_h, _to_float(fv.get("top_shell_thickness")))
+    bottom_mm = max(
+        (first_shell_h + (bottom_layers - 1) * layer_h) if bottom_layers > 0 else 0.0,
+        _to_float(fv.get("bottom_shell_thickness")),
+    )
     if wall_loops == 1:
         add_check(
             "single_wall_loop",
@@ -635,20 +827,66 @@ def run_preflight_checks(
             6,
             fix=[_fix_item("wall_loops", "3", l)],
         )
-    if 0 < top_layers <= 2 and layer_h > 0 and layer_h <= 0.2:
+    if top_layers > 0 and layer_h > 0 and top_mm < _MIN_SHELL_MM - 1e-6:
+        want_top = max(4, math.ceil(0.8 / layer_h - 1e-6))
         add_check(
             "thin_top_shell",
             "warn",
             "quality",
-            tr(l, f"Тонкая верхняя крышка ({top_layers} слоя при {layer_h:g} мм)", f"Тонка верхня кришка ({top_layers} шари при {layer_h:g} мм)", f"Thin Top Shell ({top_layers} layers at {layer_h:g} mm)"),
+            tr(l, f"Тонкая верхняя крышка ({top_layers} сл. при {layer_h:g} мм)", f"Тонка верхня кришка ({top_layers} ш. при {layer_h:g} мм)", f"Thin Top Shell ({top_layers} layers at {layer_h:g} mm)"),
             tr(
                 l,
-                f"Всего {top_layers} верхних слоя при высоте {layer_h:g} мм ({top_layers * layer_h:.2f} мм) часто дают «подушки» (pillowing) и просветы над заполнением. Рекомендуется ≥ 4 слоя.",
-                f"Лише {top_layers} верхніх шари при висоті {layer_h:g} мм ({top_layers * layer_h:.2f} мм) часто дають «подушки» (pillowing) та просвіти над заповненням. Рекомендується ≥ 4 шари.",
-                f"Only {top_layers} top layers at {layer_h:g} mm ({top_layers * layer_h:.2f} mm) often causes pillowing or gaps over infill. Use ≥ 4 layers.",
+                f"Верхняя крышка {top_mm:.2f} мм (слоёв: {top_layers}, высота {layer_h:g} мм) часто даёт «подушки» (pillowing) и просветы над заполнением. Рекомендуется слоёв: ≥ {want_top}.",
+                f"Верхня кришка {top_mm:.2f} мм (шарів: {top_layers}, висота {layer_h:g} мм) часто дає «подушки» (pillowing) та просвіти над заповненням. Рекомендується шарів: ≥ {want_top}.",
+                f"Only {top_layers} top layers at {layer_h:g} mm ({top_mm:.2f} mm) often causes pillowing or gaps over infill. Use ≥ {want_top} layers.",
             ),
             6,
-            fix=[_fix_item("top_shell_layers", "4", l)],
+            fix=[_fix_item("top_shell_layers", str(want_top), l)],
+        )
+    if bottom_layers > 0 and layer_h > 0 and bottom_mm < _MIN_SHELL_MM - 1e-6:
+        want_bottom = max(3, 1 + math.ceil(max(0.0, 0.6 - first_shell_h) / layer_h - 1e-6))
+        add_check(
+            "thin_bottom_shell",
+            "warn",
+            "quality",
+            tr(l, f"Тонкое дно ({bottom_mm:.2f} мм)", f"Тонке дно ({bottom_mm:.2f} мм)", f"Thin Bottom Shell ({bottom_mm:.2f} mm)"),
+            tr(
+                l,
+                f"Дно {bottom_mm:.2f} мм (слоёв: {bottom_layers}, высота {layer_h:g} мм) может просвечивать и продавливаться. Рекомендуется слоёв: ≥ {want_bottom}.",
+                f"Дно {bottom_mm:.2f} мм (шарів: {bottom_layers}, висота {layer_h:g} мм) може просвічувати та продавлюватися. Рекомендується шарів: ≥ {want_bottom}.",
+                f"A {bottom_mm:.2f} mm bottom ({bottom_layers} layers at {layer_h:g} mm) may be see-through and weak. Use ≥ {want_bottom} layers.",
+            ),
+            6,
+            fix=[_fix_item("bottom_shell_layers", str(want_bottom), l)],
+        )
+
+    # --- 13b. Ironing on models without flat tops ---
+    global_ironing = str(fv.get("ironing_type") or "no ironing").strip().lower()
+    ironed_organic = [
+        o for o in objects
+        if str((o.get("object_overrides") or {}).get("ironing_type", global_ironing)).strip().lower() != "no ironing"
+        and _to_float(o.get("flat_top_pct"), 100.0) < _ORGANIC_FLAT_TOP_PCT
+    ]
+    if ironed_organic:
+        o0 = ironed_organic[0]
+        add_check(
+            "ironing_on_organic",
+            "warn",
+            "quality",
+            tr(l, "Глажка на модели без плоских верхов", "Прасування на моделі без пласких верхів", "Ironing on a Model Without Flat Tops"),
+            tr(
+                l,
+                f"«{o0.get('name')}»: плоских верхов всего {_to_float(o0.get('flat_top_mm2')):.0f} мм² ({_to_float(o0.get('flat_top_pct')):.0f}% верхней поверхности). Глажка ступенчатых склонов оставляет следы и удлиняет печать.",
+                f"«{o0.get('name')}»: пласких верхів лише {_to_float(o0.get('flat_top_mm2')):.0f} мм² ({_to_float(o0.get('flat_top_pct')):.0f}% верхньої поверхні). Прасування східчастих схилів залишає сліди та подовжує друк.",
+                f'"{o0.get("name")}": only {_to_float(o0.get("flat_top_mm2")):.0f} mm² of flat tops ({_to_float(o0.get("flat_top_pct")):.0f}% of the upper surface). Ironing stepped slopes leaves marks and adds print time.',
+            ),
+            6,
+            # On a mixed plate the flat parts may still need ironing
+            fix=(
+                [_fix_item("ironing_type", "no ironing", l)]
+                if global_ironing != "no ironing" and len(ironed_organic) == len(objects)
+                else None
+            ),
         )
 
     # --- 14. Custom Start/End G-code safety audit ---

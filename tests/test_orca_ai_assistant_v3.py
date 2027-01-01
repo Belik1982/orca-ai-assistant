@@ -2094,11 +2094,11 @@ console.log("MARKDOWN_JS_OK");
         )
         self.assertTrue(res["ok"], res)
         self.assertEqual(res["width"], 240 * 3 + 4)
-        self.assertEqual(res["height"], 240)
+        self.assertEqual(res["height"], 255)  # 240 px panel + 15 px legend row
         png_raw = base64.b64decode(res["png_b64"])
         self.assertTrue(png_raw.startswith(b"\x89PNG\r\n\x1a\n"))
         w, h = struct.unpack("!II", png_raw[16:24])
-        self.assertEqual((w, h), (724, 240))
+        self.assertEqual((w, h), (724, 255))
 
         # Decode IDAT scanlines to verify low-poly box interior pixels are filled (not 12 dots!)
         idat_pos = png_raw.index(b"IDAT")

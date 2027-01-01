@@ -18,6 +18,8 @@ OVERHANG_Z_MARGIN = 0.35
 OVERHANG_45_NZ = -0.71  # just past 45 deg, so exact 45-degree chamfers are not flagged
 OVERHANG_60_NZ = -0.8660
 FLAT_TOP_NZ = 0.95
+NEAR_BED_Z_MAX = 3.0
+NEAR_BED_MIN_CELLS = 3  # ignore specks smaller than ~3 mm2
 
 
 def _ensure_orca_packages_on_path() -> None:
@@ -83,9 +85,100 @@ def _combine_matrices(vol_mat: Any | None, inst_mat: Any | None) -> Any:
     return total
 
 
+def _dilate8(mask: Any) -> Any:
+    """Grow a boolean 2D mask by one cell in all 8 directions."""
+    rows = mask.copy()
+    rows[1:] |= mask[:-1]
+    rows[:-1] |= mask[1:]
+    out = rows.copy()
+    out[:, 1:] |= rows[:, :-1]
+    out[:, :-1] |= rows[:, 1:]
+    return out
+
+
+def _find_near_bed_islands(parts: list[dict[str, Any]], obj_min: Any, obj_max: Any) -> list[dict[str, float]]:
+    """
+    Find lower regions that hang 0.3..3 mm above the bed and are not connected to the
+    bed contact within that band (e.g. raised front hooves while the rear ones stand).
+
+    The surface below 3 mm is sampled onto a 1 mm XY grid of lowest heights.
+    """
+    x0, y0, z0 = (float(c) for c in obj_min)
+    # One empty border cell on each side
+    grid_w = int(float(obj_max[0]) - x0) + 3
+    grid_h = int(float(obj_max[1]) - y0) + 3
+    if grid_w * grid_h > 4_000_000:
+        return []
+    low = np.full((grid_h, grid_w), np.inf)
+    step = 0.7  # dense enough to never skip a grid cell along a surface
+
+    for part in parts:
+        sel = part["tri_z_min"] <= z0 + NEAR_BED_Z_MAX
+        tri = np.stack([part["v0"][sel], part["v1"][sel], part["v2"][sel]], axis=1)
+        if len(tri) == 0:
+            continue
+        # Fan from the vertex opposite to the shortest edge: few samples even for long slivers
+        edges = np.linalg.norm(tri - tri[:, [1, 2, 0]], axis=2)
+        rows = np.arange(len(tri))
+        short = np.argmin(edges, axis=1)
+        a = tri[rows, short]
+        b = tri[rows, (short + 1) % 3]
+        c = tri[rows, (short + 2) % 3]
+        ns = np.ceil(edges.min(axis=1) / step).astype(np.int64) + 1
+        nt = np.ceil(edges.max(axis=1) / step).astype(np.int64) + 1
+        counts = ns * nt
+        cum = np.cumsum(counts)
+        if cum[-1] > 50_000_000:
+            return []
+        for idx in np.split(rows, np.flatnonzero(np.diff(cum // 2_000_000)) + 1):
+            n = counts[idx]
+            rep = np.repeat(idx, n)
+            local = np.arange(len(rep)) - np.repeat(np.cumsum(n) - n, n)
+            s = (local % ns[rep]) / np.maximum(ns[rep] - 1, 1)
+            t = (local // ns[rep]) / np.maximum(nt[rep] - 1, 1)
+            base = a[rep] + (b[rep] - a[rep]) * s[:, None]
+            pts = base + (c[rep] - base) * t[:, None]
+            pts = pts[pts[:, 2] <= z0 + NEAR_BED_Z_MAX]
+            ix = np.clip((pts[:, 0] - x0).astype(np.int64) + 1, 1, grid_w - 2)
+            iy = np.clip((pts[:, 1] - y0).astype(np.int64) + 1, 1, grid_h - 2)
+            np.minimum.at(low, (iy, ix), pts[:, 2] - z0)
+
+    near = low <= NEAR_BED_Z_MAX
+    grounded = low <= BED_CONTACT_Z_TOL
+    while True:
+        grown = _dilate8(grounded) & near
+        if np.array_equal(grown, grounded):
+            break
+        grounded = grown
+
+    islands: list[dict[str, float]] = []
+    cells = {(y, x) for y, x in np.argwhere(near & ~grounded).tolist()}
+    while cells:
+        stack = [cells.pop()]
+        comp: list[tuple[int, int]] = []
+        while stack:
+            y, x = stack.pop()
+            comp.append((y, x))
+            for nb in ((y + dy, x + dx) for dy in (-1, 0, 1) for dx in (-1, 0, 1)):
+                if nb in cells:
+                    cells.remove(nb)
+                    stack.append(nb)
+        if len(comp) < NEAR_BED_MIN_CELLS:
+            continue
+        ys, xs = np.array(comp).T
+        islands.append({
+            "x": round(x0 + float(xs.mean()) - 0.5, 1),
+            "y": round(y0 + float(ys.mean()) - 0.5, 1),
+            "gap_mm": round(float(low[ys, xs].min()), 2),
+            "area_mm2": float(len(comp)),
+        })
+    islands.sort(key=lambda i: -i["area_mm2"])
+    return islands[:10]
+
+
 def analyze_object_meshes_numpy(
     volume_items: list[dict[str, Any]],
-) -> dict[str, float] | None:
+) -> dict[str, Any] | None:
     """
     Pure-NumPy geometry analysis across ALL model-part volumes of a single ModelObject.
 
@@ -166,6 +259,9 @@ def analyze_object_meshes_numpy(
                 vol_mm3 = abs(signed_vol)
 
             transformed_parts.append({
+                "v0": v0,
+                "v1": v1,
+                "v2": v2,
                 "areas": areas,
                 "nz": nz,
                 "tri_z_max": tri_z_max,
@@ -190,6 +286,8 @@ def analyze_object_meshes_numpy(
     bed_contact_area = 0.0
     overhang_45_area = 0.0
     overhang_60_area = 0.0
+    flat_top_area = 0.0
+    top_projected_area = 0.0
     total_vol_mm3 = 0.0
 
     for part in transformed_parts:
@@ -200,6 +298,8 @@ def analyze_object_meshes_numpy(
 
         total_area += float(np.sum(areas))
         total_vol_mm3 += float(part["vol_mm3"])
+        flat_top_area += float(np.sum(areas[nz > FLAT_TOP_NZ]))
+        top_projected_area += float(np.sum(areas * np.maximum(nz, 0.0)))
 
         bed_mask = (tri_z_max <= (obj_z_min + BED_CONTACT_Z_TOL)) & (nz < -0.5)
         bed_contact_area += float(np.sum(areas[bed_mask]))
@@ -228,6 +328,12 @@ def analyze_object_meshes_numpy(
         "overhang_60_mm2": round(overhang_60_area, 1),
         "overhang_45_pct": round((overhang_45_area / total_area * 100.0) if total_area > 0 else 0.0, 1),
         "overhang_60_pct": round((overhang_60_area / total_area * 100.0) if total_area > 0 else 0.0, 1),
+        "flat_top_mm2": round(flat_top_area, 1),
+        # Share of the upward-facing footprint that is flat (box = 100, sphere = ~10)
+        "flat_top_pct": round(
+            min(100.0, flat_top_area / top_projected_area * 100.0) if top_projected_area > 0 else 0.0, 1
+        ),
+        "near_bed_islands": _find_near_bed_islands(transformed_parts, global_min, global_max),
     }
 
 
@@ -958,6 +1064,11 @@ def inspect_plate_geometry(lang: str = "ru") -> dict[str, Any]:
             "object_overrides": item["object_overrides"],
             "modifier_overrides": item["modifier_overrides"],
         }
+        islands = geo["near_bed_islands"] if geo else []
+        if geo:
+            obj_info["flat_top_mm2"] = geo["flat_top_mm2"]
+            obj_info["flat_top_pct"] = geo["flat_top_pct"]
+            obj_info["near_bed_islands"] = islands
         if orient_hint is not None:
             obj_info["orientation_hint"] = orient_hint
         summary["objects"].append(obj_info)
@@ -1003,6 +1114,17 @@ def inspect_plate_geometry(lang: str = "ru") -> dict[str, Any]:
                     f"«{obj_name}»: высокая и узкая деталь (отношение высоты к базе {height_ratio}:1) — рекомендуется кайма (Brim) и снижение ускорений.",
                     f"«{obj_name}»: висока та вузька деталь (відношення висоти до бази {height_ratio}:1) — рекомендується кайма (Brim) та зниження прискорень.",
                     f'"{obj_name}": tall and narrow part (height-to-base ratio {height_ratio}:1) — Brim and reduced accelerations recommended.',
+                ),
+            })
+        if islands:
+            gap = min(i["gap_mm"] for i in islands)
+            summary["warnings"].append({
+                "level": "warn",
+                "text": tr(
+                    l,
+                    f"«{obj_name}»: нижние области ({len(islands)}) не касаются стола, зазор от {gap:g} мм — они начнут печататься в воздухе.",
+                    f"«{obj_name}»: нижні області ({len(islands)}) не торкаються столу, зазор від {gap:g} мм — вони почнуть друкуватися в повітрі.",
+                    f'"{obj_name}": {len(islands)} lower region(s) do not touch the bed (gap from {gap:g} mm) and would start printing in mid-air.',
                 ),
             })
         if overhang_60_mm2 > 25.0 or overhang_45_mm2 > 80.0:

@@ -11,7 +11,7 @@ from typing import Any
 from ..core.constants import norm_lang, tr
 from .gcode_analyzer import summarize_gcode_file
 from .geometry import np
-from .mesh_renderer import SUPPORTED_VIEWS, _stamp_label, encode_rgb_png
+from .mesh_renderer import SUPPORTED_VIEWS, _stamp_label, append_legend, encode_rgb_png
 
 _FILE_PARSE_CACHE_LOCK = threading.Lock()
 _FILE_PARSE_CACHE: dict[str, Any] = {
@@ -29,6 +29,14 @@ _BASE_FEATURE_RGB: dict[int, tuple[int, int, int]] = {
     4: (37, 99, 235),    # Overhang wall / Bridge (vivid blue)
     5: (2, 132, 199),    # Brim / Skirt / Prime tower (cyan-teal)
 }
+
+_SLICE_LEGEND: tuple[tuple[str, tuple[int, int, int]], ...] = (
+    ("WALL", _BASE_FEATURE_RGB[1]),
+    ("SUPPORT", _BASE_FEATURE_RGB[2]),
+    ("INTERFACE", _BASE_FEATURE_RGB[3]),
+    ("OVERHANG", _BASE_FEATURE_RGB[4]),
+    ("BRIM", _BASE_FEATURE_RGB[5]),
+)
 
 _FEATURE_KEY_NAMES: dict[int, str] = {
     1: "outer_wall",
@@ -236,6 +244,8 @@ def render_slice_preview(
         if v_idx < len(norm_views) - 1:
             canvas[:, x_start + psize : x_start + psize + divider_w] = 58
 
+    legend = (*_SLICE_LEGEND, ("SEAM", (255, 255, 255))) if include_seams else _SLICE_LEGEND
+    canvas = append_legend(canvas, legend, bg=(24, 28, 34), fg=(226, 232, 240))
     png_bytes = encode_rgb_png(canvas)
     png_b64 = base64.b64encode(png_bytes).decode("ascii")
     raw_counts = plate.get("feature_counts") or {}
@@ -245,7 +255,7 @@ def render_slice_preview(
         "ok": True,
         "png_b64": png_b64,
         "width": total_w,
-        "height": psize,
+        "height": int(canvas.shape[0]),
         "views": norm_views,
         "plate_index": p_idx,
         "plate_count": len(plates),

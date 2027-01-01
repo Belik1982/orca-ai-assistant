@@ -21,10 +21,10 @@ from collections import deque
 from typing import TYPE_CHECKING, Any
 
 from orca_ai_assistant.core.constants import MCP_DEFAULT_HOST, MCP_DEFAULT_PORT, PLUGIN_VERSION
-from orca_ai_assistant.orca_bridge.enums import CUSTOM_GCODE_KEYS
+from orca_ai_assistant.orca_bridge.enums import CUSTOM_GCODE_KEYS, normalize_setting_category
 from orca_ai_assistant.orca_bridge.gcode_codec import lint_custom_gcode, make_unified_diff
 from orca_ai_assistant.orca_bridge.mesh_renderer import capture_and_render_plate_preview
-from orca_ai_assistant.orca_bridge.presets import read_live_setting_value
+from orca_ai_assistant.orca_bridge.presets import filament_slot_count, read_live_setting_value
 from orca_ai_assistant.orca_bridge.prompts import build_context_markdown
 from orca_ai_assistant.orca_bridge.slice_renderer import render_slice_preview_from_file
 
@@ -67,6 +67,27 @@ def _validate_mcp_gcode_path(raw_path: str) -> tuple[Path | None, str | None]:
     return resolved, None
 
 
+def _parse_slot_arg(raw_slot: Any) -> tuple[int, str]:
+    """Return `(slot, error)` for a 1-based filament slot argument (default: 1)."""
+    if isinstance(raw_slot, bool):
+        return 0, f"Invalid slot {raw_slot!r}: expected an integer >= 1."
+    try:
+        if raw_slot is None:
+            slot = 1
+        elif isinstance(raw_slot, float):
+            if not raw_slot.is_integer():
+                return 0, f"Invalid slot {raw_slot!r}: expected an integer >= 1."
+            slot = int(raw_slot)
+        else:
+            slot = int(raw_slot)
+    except (TypeError, ValueError, OverflowError):
+        return 0, f"Invalid slot {raw_slot!r}: expected an integer >= 1."
+    count = filament_slot_count()
+    if slot < 1 or 0 < count < slot:
+        return slot, f"Filament slot {slot} does not exist (loaded slots: {count or 'unknown'})."
+    return slot, ""
+
+
 def _get_process_mcp_lock() -> threading.RLock:
     lock = getattr(sys, _SYS_MCP_LOCK_ATTR, None)
     if lock is None:
@@ -93,7 +114,8 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "description": (
             "Inspect live 3D objects on the active OrcaSlicer build plate: bounding box dimensions (X/Y/Z), "
             "volume (cm3), manifold/mesh error status, first-layer bed contact area (mm2), overhang areas "
-            "(>45 deg and >60 deg), height-to-base ratio, orientation hints, AMS extruder slot assignments, and plate warnings."
+            "(>45 deg and >60 deg), flat top area, lower regions hanging just above the bed (`near_bed_islands`), "
+            "height-to-base ratio, orientation hints, AMS extruder slot assignments, and plate warnings."
         ),
         "inputSchema": {
             "type": "object",
@@ -178,7 +200,8 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "get_presets",
         "description": (
             "Read active Printer, Process, and all AMS Filament slot presets (Slot 1..N), connected printer "
-            "info, unsaved dirty overrides, and flat setting values."
+            "info, unsaved dirty overrides, and flat setting values. Filament keys in `flat_values` reflect Slot 1 only; "
+            "per-slot values (temperatures, flow, cooling) are in `filament_slots`."
         ),
         "inputSchema": {
             "type": "object",
@@ -1165,14 +1188,11 @@ class OrcaMCPServer:
                         sc.pop("end_gcode", None)
                         slots.append(sc)
                 out["filament_slots"] = slots
-            return out, False, f"Process={out.get('process_name', '—')}, Slots={len(out.get('filament_slots') or [])}"
+            return out, False, f"Process={out.get('process_preset', '—')}, Slots={len(out.get('filament_slots') or [])}"
 
         if name == "get_setting":
             category = str(args.get("category") or "").strip()
-            try:
-                slot = max(1, int(args.get("slot") or 1))
-            except (TypeError, ValueError):
-                slot = 1
+            slot, slot_err = _parse_slot_arg(args.get("slot"))
 
             keys: list[str] = []
             if args.get("key"):
@@ -1185,6 +1205,10 @@ class OrcaMCPServer:
 
             if not keys:
                 return {"ok": False, "error": "Provide 'key' or non-empty 'keys' array."}, True, "Missing key"
+
+            # The slot only matters for filament settings
+            if slot_err and any(normalize_setting_category(k, category) == "filament" for k in keys):
+                return {"ok": False, "slot": slot, "error": slot_err}, True, "Invalid slot"
 
             values = {k: read_live_setting_value(k, category=category, slot=slot) for k in keys}
             return {"ok": True, "slot": slot, "values": values}, False, f"Read {len(keys)} key(s)"
@@ -1281,7 +1305,9 @@ class OrcaMCPServer:
             if key_filter:
                 meta = CUSTOM_GCODE_KEYS[key_filter]
                 if meta.get("category") == "filament":
-                    slot_num = max(1, int(slot_arg or 1))
+                    slot_num, slot_err = _parse_slot_arg(slot_arg)
+                    if slot_err:
+                        return {"ok": False, "slot": slot_num, "error": slot_err}, True, "Invalid slot"
                     val = read_live_setting_value(key_filter, category="filament", slot=slot_num)
                     return {"ok": True, "key": key_filter, "slot": slot_num, "gcode": val}, False, f"{key_filter} (slot {slot_num})"
                 val = str(cg.get(key_filter) if key_filter in cg else read_live_setting_value(key_filter))

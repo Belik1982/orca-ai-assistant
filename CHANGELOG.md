@@ -1,5 +1,15 @@
 # Changelog
 
+## [3.3.4] - 2027-01-01
+### Fixed
+- **Presets (`presets.py`, `mcp/server.py`)**: unsaved changes of the active filament are compared with the saved preset (`selected_preset()`) and no longer come back empty; a missing saved preset is reported as `saved_preset_not_found`; reading a filament slot that does not exist is an error instead of silently returning Slot 1; the MCP call log shows the real process preset name.
+- **Pre-flight (`preflight.py`)**: checks the first layer height against the nozzle diameter and nozzle/bed temperatures above the filament range or material limit; warns about a tiny bed contact (< 10 mm²) even with a brim; modifier and support filaments count as active slots; the top shell check respects `top_shell_thickness`.
+
+### Added
+- **Pre-flight (`preflight.py`, `geometry.py`)**: thin bottom shell, carbon/glass-filled filament on a brass or stainless nozzle, no common nozzle temperature range between filaments, ironing on models without flat tops, and lower regions hanging 0.3–3 mm above the bed (also in `get_scene_info` as `near_bed_islands`).
+- **PNG previews (`mesh_renderer.py`, `slice_renderer.py`)**: color legend strip below the image.
+- `filament_slots` include `slow_down_layer_time`, `additional_cooling_fan_speed`, `overhang_fan_speed`, `overhang_fan_threshold` and the recommended nozzle temperature range.
+
 ## [3.3.3] - 2026-12-24
 ### Fixed
 - **Anthropic API spending (`providers/client.py`, `controller.py`)**: static prompt, scene context and chat history are now prompt-cached; cached tokens are counted in the usage meter; error messages and local slash-command output are no longer sent to the model; an exhausted credit balance and `stop_reason: refusal` no longer trigger a second request and get a clear message; "Instant" effort on models that cannot disable thinking uses `low` instead of the model default; replies cut by `max_tokens` are marked; the Thinking preview is no longer empty on current Claude models (which turns adaptive thinking on for Opus 4.7/4.8 at every effort except "Instant").

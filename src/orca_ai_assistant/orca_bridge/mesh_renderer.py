@@ -22,8 +22,27 @@ from .geometry import (
 SUPPORTED_VIEWS: tuple[str, ...] = ("top", "front", "side", "back", "bottom")
 DEFAULT_VIEWS: tuple[str, ...] = ("top", "front", "bottom")
 
-# 5x7 bitmap glyphs for crisp corner panel labels (TOP, FRONT, SIDE, BACK, BOTTOM)
+_MESH_RGB: dict[str, tuple[int, int, int]] = {
+    "BED": (14, 165, 233),
+    "OVERHANG >45": (239, 68, 68),
+    "OVERHANG >60": (245, 158, 11),
+    "FLAT TOP": (16, 185, 129),
+}
+_MESH_LEGEND: tuple[tuple[str, tuple[int, int, int]], ...] = (*_MESH_RGB.items(), ("WALL", (99, 132, 172)))
+
+# 5x7 bitmap glyphs for panel labels (TOP, FRONT, ...) and the color legend
 _FONT_5X7: dict[str, tuple[str, ...]] = {
+    "G": ("01111", "10000", "10000", "10011", "10001", "10001", "01111"),
+    "H": ("10001", "10001", "10001", "11111", "10001", "10001", "10001"),
+    "L": ("10000", "10000", "10000", "10000", "10000", "10000", "11111"),
+    "U": ("10001", "10001", "10001", "10001", "10001", "10001", "01110"),
+    "V": ("10001", "10001", "10001", "10001", "10001", "01010", "00100"),
+    "W": ("10001", "10001", "10001", "10101", "10101", "11011", "10001"),
+    "0": ("01110", "10001", "10011", "10101", "11001", "10001", "01110"),
+    "4": ("00010", "00110", "01010", "10010", "11111", "00010", "00010"),
+    "5": ("11111", "10000", "11110", "00001", "00001", "10001", "01110"),
+    "6": ("01110", "10000", "10000", "11110", "10001", "10001", "01110"),
+    ">": ("10000", "01000", "00100", "00010", "00100", "01000", "10000"),
     "A": ("01110", "10001", "10001", "11111", "10001", "10001", "10001"),
     "C": ("01111", "10000", "10000", "10000", "10000", "10000", "01111"),
     "K": ("10001", "10010", "10100", "11000", "10100", "10010", "10001"),
@@ -81,6 +100,31 @@ def _stamp_label(
                     if 0 <= px < w:
                         canvas[py, px] = color
         cx += 6
+
+
+def append_legend(
+    canvas: Any,
+    items: tuple[tuple[str, tuple[int, int, int]], ...],
+    *,
+    bg: tuple[int, int, int],
+    fg: tuple[int, int, int],
+) -> Any:
+    """Return `canvas` with a color legend strip below it, wrapped to the canvas width."""
+    width = canvas.shape[1]
+    placed: list[tuple[int, int, str, tuple[int, int, int]]] = []
+    x = y = 4
+    for text, rgb in items:
+        item_w = 10 + sum(6 if ch in _FONT_5X7 else 4 for ch in text)
+        if x > 4 and x + item_w > width:
+            x, y = 4, y + 11
+        placed.append((x, y, text, rgb))
+        x += item_w + 8
+
+    strip = np.full((y + 11, width, 3), bg, dtype=np.uint8)
+    for x, y, text, rgb in placed:
+        strip[y : y + 7, x : x + 7] = rgb
+        _stamp_label(strip, x + 10, y, text, color=fg)
+    return np.concatenate([canvas, strip], axis=0)
 
 
 def _render_panel(
@@ -308,10 +352,10 @@ def render_meshes_orthographic_png(
             ov60 = above_first & (nz < OVERHANG_60_NZ)
             bed_contact = (part["tri_z_max"] <= (obj_z_min + BED_CONTACT_Z_TOL)) & (nz < -0.5)
 
-            col[flat_top] = np.array([16, 185, 129], dtype=np.uint8)
-            col[ov45] = np.array([239, 68, 68], dtype=np.uint8)
-            col[ov60] = np.array([245, 158, 11], dtype=np.uint8)
-            col[bed_contact] = np.array([14, 165, 233], dtype=np.uint8)
+            col[flat_top] = _MESH_RGB["FLAT TOP"]
+            col[ov45] = _MESH_RGB["OVERHANG >45"]
+            col[ov60] = _MESH_RGB["OVERHANG >60"]
+            col[bed_contact] = _MESH_RGB["BED"]
 
             all_v0.append(part["v0"])
             all_v1.append(part["v1"])
@@ -358,13 +402,14 @@ def render_meshes_orthographic_png(
         if idx < len(norm_views) - 1:
             canvas[:, x_start + psize : x_start + psize + divider_w] = 203
 
+    canvas = append_legend(canvas, _MESH_LEGEND, bg=(248, 248, 248), fg=(45, 55, 72))
     png_bytes = encode_rgb_png(canvas)
     png_b64 = base64.b64encode(png_bytes).decode("ascii")
     return {
         "ok": True,
         "png_b64": png_b64,
         "width": total_w,
-        "height": psize,
+        "height": int(canvas.shape[0]),
         "views": norm_views,
         "triangle_count": int(len(V0)),
         "legend": {

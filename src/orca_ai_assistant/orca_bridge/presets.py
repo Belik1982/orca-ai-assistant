@@ -81,6 +81,17 @@ def _get_preset_bundle() -> Any:
         return None
 
 
+def filament_slot_count() -> int:
+    """Number of loaded filament slots, or 0 when the host does not expose them."""
+    bundle = _get_preset_bundle()
+    if bundle is None:
+        return 0
+    try:
+        return len(list(bundle.current_filament_presets() or []))
+    except Exception:
+        return 0
+
+
 def _read_raw_preset_value(
     key: str,
     category: str = "",
@@ -141,6 +152,9 @@ def read_live_setting_value(key: str, category: str = "", slot: int = 1) -> str:
     preset_val, from_preset = _read_raw_preset_value(k, cat, slot, bundle=bundle)
     if from_preset:
         return preset_val
+    # A slot that does not exist has no value: do not fall back to Slot 1
+    if cat == "filament" and 0 < filament_slot_count() < int(slot or 1):
+        return ""
 
     try:
         raw = bundle.full_config_value(k)
@@ -258,6 +272,11 @@ def _collect_dirty_diff(bundle: Any) -> list[dict[str, Any]]:
         fils_coll = getattr(bundle, "filaments", None)
         cur_fils = list(bundle.current_filament_presets() or [])
         if fils_coll is not None and cur_fils:
+            try:
+                selected_f = fils_coll.selected_preset()
+            except Exception:
+                selected_f = None
+            selected_name = str(getattr(selected_f, "name", "") or "")
             for idx, edited_f in enumerate(cur_fils, start=1):
                 if edited_f is None:
                     continue
@@ -265,13 +284,24 @@ def _collect_dirty_diff(bundle: Any) -> list[dict[str, Any]]:
                     continue
                 fname = str(getattr(edited_f, "name", "") or "")
                 saved_f = None
-                try:
-                    if fname and callable(getattr(fils_coll, "find_preset", None)):
-                        saved_f = fils_coll.find_preset(fname)
-                except Exception:
-                    saved_f = None
-                if saved_f is not None:
-                    diffs.extend(_diff_preset_pair("filament", saved_f, edited_f, slot=idx, max_items=20))
+                if fname and fname == selected_name:
+                    # find_preset() returns the edited copy of the active preset, hiding its changes
+                    saved_f = selected_f
+                else:
+                    try:
+                        saved_f = fils_coll.find_preset(fname) if fname else None
+                    except Exception:
+                        saved_f = None
+                if saved_f is None or saved_f is edited_f:
+                    diffs.append({
+                        "category": "filament",
+                        "slot": idx,
+                        "key": "saved_preset_not_found",
+                        "saved": "",
+                        "current": fname,
+                    })
+                    continue
+                diffs.extend(_diff_preset_pair("filament", saved_f, edited_f, slot=idx, max_items=20))
     except Exception:
         pass
     return diffs
@@ -291,6 +321,17 @@ def _pick_bed_temp_for_plate(bed_type: str, hot: str, textured: str, eng: str, c
         if candidate and (_parse_first_float(candidate) or 0.0) > 0.0:
             return candidate
     return hot or textured or eng or cool or ""
+
+
+# Exposed in every `filament_slots` item under their OrcaSlicer key names
+_SLOT_DIRECT_KEYS: tuple[str, ...] = (
+    "slow_down_layer_time",
+    "additional_cooling_fan_speed",
+    "overhang_fan_speed",
+    "overhang_fan_threshold",
+    "nozzle_temperature_range_low",
+    "nozzle_temperature_range_high",
+)
 
 
 def inspect_slicer_presets(lang: str = "ru", include_gcode: bool = True) -> dict[str, Any]:
@@ -380,6 +421,11 @@ def inspect_slicer_presets(lang: str = "ru", include_gcode: bool = True) -> dict
             if group_entries:
                 result["groups"][group_title] = group_entries
 
+        # Read-only inputs for Pre-Flight; kept out of flat_values so snapshots do not write them
+        result["nozzle_type"] = read_live_setting_value("nozzle_type", "printer")
+        result["support_filament"] = read_live_setting_value("support_filament", "process")
+        result["support_interface_filament"] = read_live_setting_value("support_interface_filament", "process")
+
         curr_bed_type = result["flat_values"].get("curr_bed_type", "")
 
         # Read ALL AMS/MMU filament slots via bundle.current_filament_presets()
@@ -418,6 +464,7 @@ def inspect_slicer_presets(lang: str = "ru", include_gcode: bool = True) -> dict
                 "fan_min": _extract_value_str(_safe_preset_config_value(fp, "fan_min_speed")),
                 "close_fan_first_layers": _extract_value_str(_safe_preset_config_value(fp, "close_fan_the_first_x_layers")),
                 "slow_down_for_layer_cooling": _extract_value_str(_safe_preset_config_value(fp, "slow_down_for_layer_cooling")),
+                **{k: _extract_value_str(_safe_preset_config_value(fp, k)) for k in _SLOT_DIRECT_KEYS},
                 "start_gcode": (
                     _decode_gcode_value("filament_start_gcode", _safe_preset_config_value(fp, "filament_start_gcode"))
                     if include_gcode else ""
@@ -459,6 +506,7 @@ def inspect_slicer_presets(lang: str = "ru", include_gcode: bool = True) -> dict
                 "fan_min": fv.get("fan_min_speed", ""),
                 "close_fan_first_layers": fv.get("close_fan_the_first_x_layers", ""),
                 "slow_down_for_layer_cooling": fv.get("slow_down_for_layer_cooling", ""),
+                **{k: fv.get(k, "") for k in _SLOT_DIRECT_KEYS},
                 "start_gcode": "",
                 "end_gcode": "",
                 "is_dirty": False,
